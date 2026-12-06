@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { API, authHeader, getJSON } from '../lib/api'
+import { API, authHeader, getJSON, readBody } from '../lib/api'
 
 /** Prediction, suitability and the field time series for one farm.
  *
@@ -87,8 +87,7 @@ export function useFarmData(farm) {
     try {
       const r = await fetch(API + '/farms/' + id + '/timeseries?refresh=true',
         { headers: await authHeader() })
-      const body = await r.json()
-      if (!r.ok) throw new Error(body.detail ?? 'HTTP ' + r.status)
+      await readBody(r)
       setAttempt((n) => n + 1)
     } catch (e) {
       setErr(e.message === 'Failed to fetch'

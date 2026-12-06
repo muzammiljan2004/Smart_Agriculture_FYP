@@ -142,11 +142,8 @@ def test_farmer_cannot_read_portal_tables(farmers, is_denied, table):
     assert is_denied(lambda: farmers["a"].table(table).select("*").limit(1).execute())
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 17: the farms UPDATE policy lets a "
-                   "farmer set harvest_confirmed and a future actual_harvest_date "
-                   "directly, bypassing POST /harvest/confirm's checks")
 def test_farmer_cannot_set_future_harvest_directly(farmers, is_denied):
+    """Audit finding 17."""
     future = (date.today() + timedelta(days=60)).isoformat()
     assert is_denied(lambda: farmers["a"].table("farms").update(
         {"harvest_confirmed": True, "actual_harvest_date": future})
@@ -212,11 +209,8 @@ def test_employee_cannot_verify(gov, survey, is_denied):
         .eq("id", survey["id"]).execute())
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 7: the survey review policy lets a "
-                   "manager update any column (verified_yield, notes, officer_id), not "
-                   "only status and reviewer columns")
 def test_review_cannot_change_ground_truth(gov, survey, service):
+    """Audit finding 7."""
     from postgrest.exceptions import APIError
 
     try:
@@ -242,13 +236,11 @@ def test_manager_cannot_grant_super_admin(gov, accounts, is_denied):
 
 
 # --------------------------------------------------------------- research
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 3: dataset_versions accepts client "
-                   "INSERTs (storage_path included); only ml-service should create rows")
 def test_client_cannot_register_dataset(research, is_denied):
+    """Audit finding 3: only ml-service registers datasets (it picks storage_path)."""
     assert is_denied(lambda: research["trainer"].table("dataset_versions").insert({
         "description": "x", "storage_path": "../../etc/passwd",
-        "schema_validated": True, "uploaded_by": research["trainer_id"]}).execute())
+        "schema_validated": False, "uploaded_by": research["trainer_id"]}).execute())
 
 
 def test_viewer_cannot_register_dataset(research, is_denied):

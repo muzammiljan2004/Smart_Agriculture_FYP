@@ -113,7 +113,7 @@ def main():
     filled = sum(1 for r in rows.values() if (r.get("yield_t_ha") or "").strip())
     print(f"\nwrote {CSV_PATH}  ({ok} fetched, {failed} failed, {len(rows)} rows total)")
     print(f"{filled}/{len(rows)} rows have a yield. Fill yield_t_ha from PBS district "
-          f"tables, then: python -m app.train")
+          f"tables, then: python -m scripts.train_real")
 
 
 if __name__ == "__main__":

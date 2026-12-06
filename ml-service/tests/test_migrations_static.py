@@ -15,10 +15,6 @@ def test_migration_names_are_ordered_and_unique():
     assert all(re.fullmatch(r"\d{14}", s) for s in stamps)
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 1: advisor_fixes.sql revokes "
-                   "public.rls_auto_enable(), which no migration creates, so the schema "
-                   "cannot be rebuilt from the repo")
 def test_every_referenced_function_is_created():
     referenced = set(re.findall(r"on function public\.(\w+)\(", ALL))
     created = set(re.findall(r"create (?:or replace )?function public\.(\w+)\(", ALL))

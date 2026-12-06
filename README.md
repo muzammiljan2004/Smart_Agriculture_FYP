@@ -76,8 +76,8 @@ python -m scripts.fetch_historical_ndvi              # wheat / rabi
 python -m scripts.fetch_historical_ndvi --crop rice  # rice / kharif
 ```
 
-Then fill `yield_t_ha` in `ml-service/data/training.csv` from PBS district
-yield tables and re-run `python -m app.train`. **Until rice rows have yields,
+The production dataset is `ml-service/data/training_data_real.csv` (PBS district
+yields joined to Sentinel-2 composites); retrain with `python -m scripts.train_real`. **Until rice rows have yields,
 the model refuses rice predictions with a 422** rather than returning a
 wheat-shaped guess — see `trained_crops` in `GET /health`.
 
@@ -231,7 +231,7 @@ and delete them in a `finally` block. Nothing persists.
 
 - [x] 1. Project structure
 - [x] 2. Schema + RLS migration
-- [x] 3. FastAPI `/predict` + synthetic-trained Random Forest
+- [x] 3. FastAPI `/predict` + Random Forest
 - [x] 4. GEE Sentinel-2 script + `GET /farms/{id}/predict`
 - [x] 5. React auth, farm form, dashboard
 - [x] 6. JWT ownership check on /farms/{id}/predict (403)

@@ -30,9 +30,6 @@ def test_future_harvest_date_is_rejected(client, fake_db, seed_farm):
     assert fake_db.rows("farms")[0]["harvest_confirmed"] is False
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="new finding N2: POST /harvest/confirm accepts an "
-                   "actual_harvest_date earlier than the farm's planting_date")
 def test_harvest_before_sowing_is_rejected(client, seed_farm):
     f = seed_farm(planted="2026-11-15")
     r = _confirm(client, f, "2026-10-01")
@@ -160,9 +157,6 @@ def alerts_literal():
     return re.search(r'"emailed_at":\s*"([^"]+)"', src).group(1)
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 19: alert email still says 'running "
-                   "on a synthetic model' although the served model is trained on PBS data")
 def test_alert_email_text_is_not_stale():
     import inspect
 
@@ -177,9 +171,6 @@ def test_open_meteo_down_does_not_break_prediction(client, fake_meteo, seed_farm
     assert r.status_code == 200
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="new finding N1 (same root cause): an Open-Meteo "
-                   "outage while building the land profile escapes /suitability as a 500")
 def test_open_meteo_down_suitability_is_readable(client, fake_meteo, seed_farm):
     from fastapi.testclient import TestClient
 

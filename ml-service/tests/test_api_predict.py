@@ -40,7 +40,8 @@ def test_unseen_crop_is_refused(client, seed_farm, bundle, monkeypatch):
 
 def test_unknown_crop_is_400(client):
     r = client.post("/predict", json={"ndvi": .5, "evi": .3, "ndwi": .1, "savi": .3,
-                                      "nbr": .2, "crop_type": "banana"})
+                                      "nbr": .2, "crop_type": "banana"},
+                    headers=bearer(FARMER_A))
     assert r.status_code == 400 and "unknown crop" in r.json()["detail"]
 
 
@@ -137,15 +138,24 @@ def test_predict_writes_one_prediction_row(client, fake_db, seed_farm):
     assert len(fake_db.rows("predictions")) == 1
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 4: the Farms page loads each card "
-                   "through GET /farms/{id}/predict, which inserts a predictions row "
-                   "(and can send alert email) on every page open")
 def test_opening_farms_list_creates_no_prediction_rows(client, fake_db, seed_farm):
+    """Audit finding 4: the Farms page loads each card through a read-only route."""
     farms = [seed_farm(), seed_farm(crop="rice")]
+    client.get(f"/farms/{farms[0]['id']}/predict", headers=bearer(FARMER_A))   # one real run
+    before = len(fake_db.rows("predictions"))
     src = (ROOT / "frontend/src/pages/FarmsPage.jsx").read_text(encoding="utf-8")
-    route = "/predict" if "'/predict'" in src else None
-    assert route, "FarmsPage no longer calls /predict; update this test"
+    assert "'/summary'" in src and "'/predict'" not in src
     for f in farms:                       # what useFarmSummaries does on mount
-        client.get(f"/farms/{f['id']}{route}", headers=bearer(FARMER_A))
-    assert fake_db.rows("predictions") == []
+        r = client.get(f"/farms/{f['id']}/summary", headers=bearer(FARMER_A))
+        assert r.status_code == 200
+    assert len(fake_db.rows("predictions")) == before
+
+
+def test_summary_returns_latest_stored_prediction(client, seed_farm):
+    f = seed_farm()
+    none = client.get(f"/farms/{f['id']}/summary", headers=bearer(FARMER_A)).json()
+    assert none["predicted_yield"] is None and none["growth"]["stage"]
+    p = client.get(f"/farms/{f['id']}/predict", headers=bearer(FARMER_A)).json()
+    s = client.get(f"/farms/{f['id']}/summary", headers=bearer(FARMER_A)).json()
+    assert s["predicted_yield"] == p["predicted_yield"] and s["unit"] == "t/ha"
+    assert isinstance(s["alerts"], list)

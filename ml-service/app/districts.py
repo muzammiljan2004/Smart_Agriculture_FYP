@@ -11,11 +11,10 @@ that no script can ever fetch imagery for.
 # circle around the farm's own pin. Nothing about the pipeline is limited to
 # the three boxes below any more.
 #
-# Kept because three callers still read it, none of which should grow into a
+# Kept because two callers still read it, neither of which should grow into a
 # reason to restore the 3-district architecture:
 #   app/gee.py                    default bbox for fetch_indices() + self-check
 #   scripts/fetch_historical_ndvi.py   superseded by build_training_dataset.py
-#   scripts/seed_district_yields.py    superseded by load_district_yields.py
 #
 # Do not add a fourth district here. Add it to the GAUL path instead.
 #

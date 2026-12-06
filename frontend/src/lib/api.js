@@ -33,7 +33,37 @@ export async function getJSON(path) {
     }
     throw e
   }
-  const body = await r.json()
-  if (!r.ok) throw new Error(body.detail ?? 'HTTP ' + r.status)
+  return readBody(r)
+}
+
+/** FastAPI's `detail` as one readable line. A 422 carries an ARRAY of
+ *  {loc, msg} objects, which new Error() would print as "[object Object]". */
+export function detailText(detail) {
+  if (!detail) return null
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    return detail.map((d) => {
+      const where = (d.loc ?? []).filter((p) => p !== 'body').join('.')
+      return where ? `${where}: ${d.msg}` : d.msg
+    }).join('; ')
+  }
+  return JSON.stringify(detail)
+}
+
+/** The JSON body of a response, or a thrown Error a person can read.
+ *
+ * Parsed from text, not r.json(): a proxy error page or a crashed worker
+ * returns HTML, and r.json() would throw a SyntaxError that says nothing
+ * about the service being down. */
+export async function readBody(r) {
+  const text = await r.text()
+  let body = null
+  try { body = text ? JSON.parse(text) : null } catch { /* not JSON */ }
+  if (!r.ok) {
+    throw new Error(detailText(body?.detail) ?? (r.status >= 500
+      ? `The prediction service is unavailable (HTTP ${r.status}). Try again in a minute.`
+      : `The request failed (HTTP ${r.status}).`))
+  }
+  if (body === null) throw new Error('The prediction service returned an unreadable response.')
   return body
 }

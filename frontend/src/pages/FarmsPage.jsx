@@ -4,12 +4,13 @@ import { fmtShort, title } from '../lib/format'
 import FarmMap from '../components/FarmMap'
 import { Badge, Button, Card, CardHead, PageHead, Skeleton } from '../components/ui'
 
-/** One /predict per farm, resolved independently.
+/** One /summary per farm, resolved independently.
  *
- * WHY ONE CALL PER FARM. There is no bulk endpoint, and inventing one would be
- * backend work this page does not need: each call is a model run against rows
- * already in the database, not a satellite fetch. They are fired together and
- * land as they finish, so a slow farm never blocks the others.
+ * /summary is READ-ONLY: the latest stored prediction, open alerts and growth
+ * stage. This page used to call /predict, which inserts a predictions row and
+ * re-runs the alert rules (and can send email) -- so merely opening the list
+ * wrote to the database once per farm. Calls are fired together and land as
+ * they finish, so a slow farm never blocks the others.
  *
  * A failure is kept as a reason string rather than dropped. A card that shows
  * "needs imagery" is useful; a card that silently omits its yield is not.
@@ -21,7 +22,7 @@ function useFarmSummaries(farms) {
     let alive = true
     setById({})
     farms.forEach((f) => {
-      getJSON('/farms/' + f.id + '/predict')
+      getJSON('/farms/' + f.id + '/summary')
         .then((pred) => alive && setById((m) => ({ ...m, [f.id]: { pred } })))
         .catch((e) => alive && setById((m) => ({ ...m, [f.id]: { error: e.message } })))
     })
@@ -33,7 +34,7 @@ function useFarmSummaries(farms) {
 
 function statusOf(s) {
   if (!s) return { tone: 'grey', label: 'Loading…' }
-  if (s.error) return { tone: 'grey', label: 'No prediction' }
+  if (s.error || s.pred.predicted_yield == null) return { tone: 'grey', label: 'No prediction' }
   const a = s.pred.alerts ?? []
   const crit = a.filter((x) => x.severity === 'critical').length
   if (crit) return { tone: 'red', label: `${crit} critical alert${crit > 1 ? 's' : ''}` }
@@ -96,7 +97,7 @@ export default function FarmsPage({ farms, selectedId, onSelect, onNavigate, onA
                   <div className="flex items-baseline justify-between border-b border-leaf-100 py-2.5">
                     <dt className="text-sm text-muted">Predicted yield</dt>
                     <dd className="tnum text-sm font-semibold">
-                      {s ? (s.error ? <span className="text-muted">—</span>
+                      {s ? (s.error || s.pred.predicted_yield == null ? <span className="text-muted">—</span>
                         : `${s.pred.predicted_yield.toFixed(2)} ${s.pred.unit}`) : <Skeleton className="h-3 w-16" />}
                     </dd>
                   </div>

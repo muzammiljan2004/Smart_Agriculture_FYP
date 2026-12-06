@@ -74,7 +74,7 @@ Read each message aloud as if to a farmer with no technical background.
 | T-2 | Spell-check the landing page, the three login screens and the PDF | No typos | |
 | T-3 | Search the UI, README and emails for "Sheikhupura" / "wheat" as if they were the only district/crop | None left: the app covers 34 districts and 11 crops (the farmer login still says "Wheat yield, forecast from orbit") | |
 | T-4 | Search the README for "170 rows" and "4.7 MB" | Replaced by the real figures (2,378 training rows; model file about 77 MB) | |
-| T-5 | Read the alert email body | Does not say "running on a synthetic model" (automated test currently xfails on this: audit finding 19) | |
+| T-5 | Read the alert email body | Says the model is trained on PBS yields and Sentinel-2 imagery (audit finding 19, fixed and covered by an automated test) | |
 | T-6 | Check footers and "about" text for placeholder names | Real team names and university | |
 
 ## 7. Operations (needs a deployment)

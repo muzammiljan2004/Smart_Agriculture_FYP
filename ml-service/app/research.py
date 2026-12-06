@@ -281,6 +281,24 @@ def validate_csv(text: str) -> tuple[int, list[str]]:
 
 # ------------------------------------------------------------------ logging
 
+def _dataset_path(ds: dict) -> Path:
+    """The dataset's file, confined to DATA_DIR.
+
+    storage_path is a database value, so it is checked like user input: an
+    absolute path or a ../ escape is refused BEFORE touching the disk, or the
+    "missing from disk" error would tell the caller which files exist.
+    """
+    raw = str(ds["storage_path"])
+    root = DATA_DIR.resolve()
+    path = (DATA_DIR.parent / raw).resolve()
+    if Path(raw).is_absolute() or not path.is_relative_to(root):
+        raise DatasetInvalid("The dataset's storage path points outside the research data "
+                             "folder and was refused.")
+    if not path.exists():
+        raise DatasetInvalid(f"Dataset file is missing from disk: {raw}")
+    return path
+
+
 def _log(run_id: str, line: str) -> None:
     """Append one progress line. Never raises: a logging failure must not kill
     a training run that is otherwise fine."""
@@ -835,12 +853,7 @@ def _run_training(run: dict) -> dict:
             f"dataset_version {ds['id'][:8]} failed schema validation and cannot "
             "be trained on. Upload a corrected file."
         )
-
-    path = Path(ds["storage_path"])
-    if not path.is_absolute():
-        path = DATA_DIR.parent / path
-    if not path.exists():
-        raise DatasetInvalid(f"Dataset file is missing from disk: {ds['storage_path']}")
+    path = _dataset_path(ds)
 
     scope = _scope_of(run)
     _log(run_id, f"loading {path.name}"
@@ -963,12 +976,12 @@ def _run_evaluation(run: dict) -> dict:
           .eq("id", run["dataset_version_id"]).single().execute().data)
     if not ds:
         raise DatasetInvalid("The run references a dataset_version that no longer exists.")
-
-    path = Path(ds["storage_path"])
-    if not path.is_absolute():
-        path = DATA_DIR.parent / path
-    if not path.exists():
-        raise DatasetInvalid(f"Dataset file is missing from disk: {ds['storage_path']}")
+    if not ds["schema_validated"]:
+        raise DatasetInvalid(
+            f"dataset_version {ds['id'][:8]} failed schema validation and cannot "
+            "be evaluated against. Upload a corrected file."
+        )
+    path = _dataset_path(ds)
 
     scope = _scope_of(run)
     if scope:
@@ -1078,18 +1091,20 @@ def _run_evaluation(run: dict) -> dict:
 
 # ------------------------------------------------------------------ driver
 
-def _execute(run_id: str) -> None:
+def _execute(run_id: str, claimed: bool = False) -> None:
+    """Run one job. `claimed` means the caller already flipped the row from
+    queued to running atomically (POST /research/runs/{id}/start does)."""
     try:
         run = (db().table("model_runs").select("*").eq("id", run_id)
                .single().execute().data)
         if not run:
             return
-        if run["job_status"] != "queued":
-            # Already picked up. Returning rather than raising keeps a
-            # double-POST idempotent instead of running the job twice.
-            return
-
-        _patch(run_id, job_status="running", started_at=_now())
+        if not claimed:
+            if run["job_status"] != "queued":
+                # Already picked up. Returning rather than raising keeps a
+                # double-POST idempotent instead of running the job twice.
+                return
+            _patch(run_id, job_status="running", started_at=_now())
         _log(run_id, f"started {run['run_kind']} for {run['model_type']}")
 
         result = (_run_training(run) if run["run_kind"] == "training"
@@ -1118,8 +1133,8 @@ def _execute(run_id: str) -> None:
 
 
 def start(run_id: str) -> None:
-    """Accept a queued run and execute it on a daemon thread."""
-    threading.Thread(target=_execute, args=(run_id,), daemon=True).start()
+    """Execute a run the caller has already claimed, on a daemon thread."""
+    threading.Thread(target=_execute, args=(run_id, True), daemon=True).start()
 
 
 def reap_stale() -> int:

@@ -21,9 +21,11 @@ FARM_ROUTES = [
     ("post", "/farms/{id}/harvest/confirm", {"harvested": True,
                                              "actual_harvest_date": "2026-04-20"}),
     ("get", "/farms/{id}/lifecycle", None),
+    ("get", "/farms/{id}/summary", None),
 ]
 OTHER_AUTHED = [
     ("get", "/farms", None),
+    ("post", "/predict", {"ndvi": .6, "evi": .4, "ndwi": .2, "savi": .4, "nbr": .3}),
     ("post", "/research/runs/{id}/start", None),
     ("post", "/gov/accounts", {}),
     ("post", "/research/accounts", {}),
@@ -242,10 +244,6 @@ def test_crop_check_ee_failure_is_503(client, seed_farm, fake_ee, mode):
     assert r.status_code == 503
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="new finding N1: /farms/{id}/suitability catches "
-                   "only LookupError, so an Earth Engine timeout or auth failure while "
-                   "building the land profile escapes as an unhandled 500")
 @pytest.mark.parametrize("mode", ["timeout", "auth"])
 def test_suitability_ee_down_is_503(client, seed_farm, fake_ee, mode):
     from fastapi.testclient import TestClient
@@ -272,8 +270,6 @@ def test_gee_deadline_does_not_hang():
 
 
 # --------------------------------------------------------------- open endpoint
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 16: POST /predict requires no login")
 def test_post_predict_requires_login(client):
     r = client.post("/predict", json={"ndvi": 0.6, "evi": 0.4, "ndwi": 0.2,
                                       "savi": 0.4, "nbr": 0.3, "crop_type": "wheat"})

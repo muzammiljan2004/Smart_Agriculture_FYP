@@ -40,7 +40,7 @@ def test_injection_in_path_params_is_plain_404(client, p):
 @pytest.mark.parametrize("p", PAYLOADS)
 def test_injection_in_crop_type_is_refused_as_data(client, p):
     r = client.post("/predict", json={"ndvi": .5, "evi": .3, "ndwi": .1, "savi": .3,
-                                      "nbr": .2, "crop_type": p})
+                                      "nbr": .2, "crop_type": p}, headers=bearer(FARMER_A))
     assert r.status_code in (400, 422)
     assert r.headers["content-type"].startswith("application/json")
 

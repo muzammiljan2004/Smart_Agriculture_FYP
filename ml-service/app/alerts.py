@@ -244,8 +244,8 @@ def send_email(farm: dict, alert: dict) -> bool:
         f"Farm:     {farm['farmer_name']}\n"
         f"District: {farm['district']}\n"
         f"Crop:     {farm['crop_type']}\n\n"
-        f"This is a preliminary system running on a synthetic model. "
-        f"Treat it as indicative, not as agronomic advice.\n"
+        f"Predictions come from a Random Forest trained on PBS district yields and "
+        f"Sentinel-2 imagery. Treat them as indicative, not as agronomic advice.\n"
     )
 
     try:

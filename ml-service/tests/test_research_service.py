@@ -102,10 +102,6 @@ def _error(run):
     return None
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 3: evaluation resolves storage_path "
-                   "without confining it to DATA_DIR, so ../ paths are followed and the "
-                   "error reveals whether a file outside it exists")
 @pytest.mark.parametrize("outside", ["../app/main.py", "../../README.md"])
 def test_relative_escape_path_is_rejected(fake_db, outside):
     exists = _error(_ds(fake_db, outside))
@@ -113,17 +109,11 @@ def test_relative_escape_path_is_rejected(fake_db, outside):
     assert exists == missing and "missing from disk" not in (exists or "")
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 3: an absolute storage_path is used "
-                   "as-is by evaluation")
 def test_absolute_path_is_rejected(fake_db):
     msg = _error(_ds(fake_db, __file__))
     assert msg and "outside" in msg.lower()
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 3: _run_evaluation never checks "
-                   "schema_validated (training does)")
 def test_unvalidated_dataset_cannot_be_evaluated(fake_db):
     msg = _error(_ds(fake_db, "training_data_real.csv", validated=False))
     assert msg and "schema validation" in msg
@@ -196,10 +186,6 @@ def test_start_finished_run_is_idempotent(client, queued, profiles):
     assert r.json()["started"] is False and queued == []
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 12: /start checks job_status then "
-                   "hands off to a thread; nothing flips the row atomically, so two quick "
-                   "requests both pass the 'queued' check and start the job twice")
 def test_double_start_runs_once(client, queued):
     for _ in range(2):
         client.post("/research/runs/run-9/start", headers=bearer(RES_TRAINER))

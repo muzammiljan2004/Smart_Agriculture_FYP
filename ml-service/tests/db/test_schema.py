@@ -12,10 +12,6 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 @pytest.mark.slow
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="audit finding 1: advisor_fixes.sql revokes "
-                   "public.rls_auto_enable(), which no migration creates, so a replay "
-                   "from scratch fails")
 def test_migrations_apply_from_scratch(test_env):
     if not shutil.which("supabase"):
         pytest.skip("supabase CLI not on PATH")

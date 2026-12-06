@@ -26,7 +26,6 @@ NOTES / deviations, both forced by the data rather than chosen:
 """
 import argparse
 import csv
-import shutil
 import sys
 from collections import Counter
 from pathlib import Path
@@ -91,7 +90,6 @@ REAL_CSV = DATA / "training_data_real.csv"
 SOIL_CSV = DATA / "district_soil.csv"
 WEATHER_CSV = DATA / "district_season_weather.csv"
 MODEL_PATH = Path(__file__).resolve().parents[1] / "app" / "model.pkl"
-FALLBACK_PATH = MODEL_PATH.with_name("model_synthetic.pkl")
 
 TEST_SEASONS = {"2021-22", "2022-23"}
 N_FOLDS = 5
@@ -498,16 +496,7 @@ def main():
         print("\n--no-save: model.pkl untouched")
         return
 
-    # ---- save, keeping the synthetic model as a labelled fallback --------
-    if MODEL_PATH.exists():
-        try:
-            old = joblib.load(MODEL_PATH)
-            if str(old.get("source", "")).startswith("synthetic") and not FALLBACK_PATH.exists():
-                shutil.copy2(MODEL_PATH, FALLBACK_PATH)
-                print(f"\nkept synthetic model as {FALLBACK_PATH.name}")
-        except Exception as e:
-            print(f"\ncould not inspect existing model ({e}); not overwriting fallback")
-
+    # ---- save ------------------------------------------------------------
     joblib.dump({
         "model": rf,
         "feature_names": names,

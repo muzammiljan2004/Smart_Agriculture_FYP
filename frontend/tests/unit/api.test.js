@@ -35,18 +35,15 @@ describe('api.js', () => {
     await expect(getJSON('/x')).rejects.toThrow(/Cannot reach the prediction service/)
   })
 
-  // audit finding 15: r.json() runs before the status check, so a non-JSON
-  // 5xx (proxy error page, uvicorn crash) throws a SyntaxError instead of a
-  // readable message. it.fails = strict expected failure: flips to an error
-  // the day the defect is fixed.
-  it.fails('non-JSON 5xx becomes a readable error (finding 15)', async () => {
+  // audit finding 15 (fixed): a non-JSON 5xx used to throw a SyntaxError.
+  it('non-JSON 5xx becomes a readable error (finding 15)', async () => {
     respond(502, '<html>Bad Gateway</html>', 'text/html')
     await expect(getJSON('/x')).rejects.toThrow(/502|unavailable|server/i)
   })
 
-  // audit finding 15: FastAPI's 422 detail is an array of objects, which
-  // becomes "[object Object]" when passed to new Error().
-  it.fails('FastAPI 422 detail array is shown as readable text (finding 15)', async () => {
+  // audit finding 15 (fixed): FastAPI's 422 detail array used to print
+  // as "[object Object]".
+  it('FastAPI 422 detail array is shown as readable text (finding 15)', async () => {
     respond(422, { detail: [{ loc: ['body', 'ndvi'], msg: 'field required', type: 'missing' }] })
     await expect(getJSON('/x')).rejects.toThrow(/ndvi.*field required/)
   })

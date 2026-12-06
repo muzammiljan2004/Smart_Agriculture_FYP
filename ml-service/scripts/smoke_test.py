@@ -38,7 +38,7 @@ from supabase import create_client
 
 from app.db import db
 from app.main import app
-from app.train import MODEL_PATH
+from app.main import MODEL_PATH
 
 load_dotenv()
 

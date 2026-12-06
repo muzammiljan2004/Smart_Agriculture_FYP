@@ -23,9 +23,9 @@ from app.field import no_crop
 MIN_ROWS_CONFIDENT = 150
 from app.growth import default_sowing_date, growth_stage
 from app import report
-from app.train import MODEL_PATH
 
 FEATURES = INDEX_FEATURES
+MODEL_PATH = Path(__file__).parent / "model.pkl"
 _bundle = None
 
 
@@ -41,12 +41,8 @@ async def lifespan(app: FastAPI):
         MODEL_PATH = MODEL_PATH.parent / Path(os.environ["ML_MODEL"]).name
     if not MODEL_PATH.exists():
         # model.pkl is deliberately NOT committed: it is 30s of CPU away from
-        # data/training_data_real.csv, which IS committed. Point at the real
-        # trainer when that data exists, and only fall back to the synthetic
-        # one when it does not.
-        real_csv = MODEL_PATH.resolve().parents[1] / "data" / "training_data_real.csv"
-        how = ("python -m scripts.train_real" if real_csv.exists()
-               else "python -m app.train   (synthetic; no real dataset found)")
+        # data/training_data_real.csv, which IS committed.
+        how = "python -m scripts.train_real"
         raise RuntimeError(f"{MODEL_PATH} missing. Run: {how}")
     _bundle = joblib.load(MODEL_PATH)
     missing = [c for c in CROPS if c not in _bundle["trained_crops"]]
@@ -374,7 +370,7 @@ def predict(f: Features, extra: dict | None = None) -> Prediction:
             422,
             f"model has no training rows for {f.crop_type!r} (trained on: "
             f"{_bundle['trained_crops']}). Add {f.crop_type} seasons to "
-            f"data/training.csv with PBS yields and re-run python -m app.train.",
+            f"data/training_data_real.csv with PBS yields and re-run python -m scripts.train_real.",
         )
 
     x = np.array([build_vector(f, extra)])
@@ -587,7 +583,9 @@ def health():
 
 
 @app.post("/predict", response_model=Prediction)
-def predict_endpoint(f: Features):
+def predict_endpoint(f: Features, user_id: str = Depends(current_user_id)):
+    """Raw-feature prediction. Login required like every other route: open, it
+    let anyone on the internet spend this service's CPU."""
     return predict(f)
 
 
@@ -863,6 +861,12 @@ def farm_suitability(farm_id: str, user_id: str = Depends(current_user_id)):
         profile = land_profile_for(farm_row)
     except LookupError as e:
         raise HTTPException(503, f"land data unavailable for this location: {e}")
+    except Exception as e:                           # noqa: BLE001
+        # Earth Engine (soil) or Open-Meteo (climate) down, slow or refusing.
+        # The first profile build needs both; say so instead of a bare 500.
+        print(f"[suitability] land profile failed for {farm_id[:8]}: {e}")
+        raise HTTPException(503, "Soil and climate data could not be fetched right now "
+                                 "(Earth Engine or Open-Meteo unavailable). Try again later.")
 
     results = suitability.assess(profile, district=farm_row["district"])
     soil = profile["soil"]
@@ -919,6 +923,36 @@ def farm_crop_check(farm_id: str, user_id: str = Depends(current_user_id)):
             print(f"[crop-check] failed for {farm_id[:8]}: {e}")
             raise HTTPException(503, f"Earth Engine unavailable: {e}")
     return {"farm_id": farm_id, **_crop_checks[key]}
+
+
+@app.get("/farms/{farm_id}/summary")
+def farm_summary(farm_id: str, user_id: str = Depends(current_user_id)):
+    """What the Farms list shows per card: the latest STORED prediction, the
+    open alerts and the growth stage. Read-only.
+
+    The list used to call /predict per farm, and every call inserted a
+    predictions row, re-ran the alert rules and could send email -- opening a
+    page wrote to the database. A card needs the last result, not a new one.
+    """
+    farm_row = owned_farm(farm_id, user_id)
+    latest = (db().table("predictions")
+              .select("predicted_yield, confidence_interval, model_used, created_at")
+              .eq("farm_id", farm_id).order("created_at", desc=True).limit(1)
+              .execute().data or [None])[0]
+    open_alerts = (db().table("alerts").select("*").eq("farm_id", farm_id)
+                   .eq("resolved", False).order("triggered_at", desc=True)
+                   .execute().data or [])
+    pd_raw = farm_row.get("planting_date")
+    return {
+        "farm_id": farm_id,
+        "predicted_yield": latest["predicted_yield"] if latest else None,
+        "unit": "t/ha",
+        "model_used": latest["model_used"] if latest else None,
+        "predicted_at": latest["created_at"] if latest else None,
+        "alerts": open_alerts,
+        "growth": growth_stage(farm_row["crop_type"],
+                               date.fromisoformat(pd_raw) if pd_raw else None),
+    }
 
 
 @app.get("/farms/{farm_id}/report")
@@ -1304,7 +1338,7 @@ def confirm_harvest(farm_id: str, body: HarvestConfirm,
     scripts/validate_harvest.py scores the detector against -- which is the
     only thing that will ever turn `confidence` into a measured number.
     """
-    owned_farm(farm_id, user_id)
+    farm_row = owned_farm(farm_id, user_id)
 
     if body.harvested and not body.actual_harvest_date:
         # Also a CHECK in the migration; refused here so the caller gets a
@@ -1312,6 +1346,10 @@ def confirm_harvest(farm_id: str, body: HarvestConfirm,
         raise HTTPException(422, "actual_harvest_date is required when harvested is true")
     if body.actual_harvest_date and body.actual_harvest_date > date.today():
         raise HTTPException(422, "actual_harvest_date cannot be in the future")
+    sown = farm_row.get("planting_date")
+    if body.actual_harvest_date and sown and body.actual_harvest_date < date.fromisoformat(sown):
+        raise HTTPException(422, f"actual_harvest_date cannot be before the sowing date ({sown}). "
+                                 "Correct the sowing date on the farm if it is wrong.")
 
     patch = {
         "harvest_confirmed": body.harvested,
@@ -1525,9 +1563,14 @@ def start_run(run_id: str, user_id: str = Depends(current_user_id)):
         raise HTTPException(403, "only the researcher who queued this run, or a "
                                  "research lead, can start it")
 
-    if run["job_status"] != "queued":
-        # Idempotent rather than an error: a double-click in the UI or a retried
-        # request must not start the same training twice.
+    # Claim the run in ONE conditional update: only a request that flips it from
+    # queued to running starts it. Checking job_status and then starting was
+    # two steps, so two quick requests (a double-click, a retry) both saw
+    # 'queued' and trained the same model twice.
+    claimed = (db().table("model_runs")
+               .update({"job_status": "running", "started_at": research._now()})
+               .eq("id", run_id).eq("job_status", "queued").execute().data)
+    if not claimed:
         return {"run_id": run_id, "job_status": run["job_status"], "started": False}
 
     research.start(run_id)

@@ -196,7 +196,7 @@ if __name__ == "__main__":
         },
         "alerts": [{"type": "low_yield", "severity": "warning",
                     "message": "Predicted yield 2.4 t/ha is 25% below the district average."}],
-        "caveats": ["Model trained on synthetic data - illustrative only."],
+        "caveats": ["No wheat yield records for Okara yet - district comparison and trend are unavailable."],
     }
     data = build(farm, pred)
     assert data[:4] == b"%PDF", "not a PDF"

@@ -158,6 +158,11 @@ export async function installMocks(page, state) {
     state.calls.push(['api', req.method(), p])
     if (p === '/health') return json(route, 200, { status: 'ok', trained_crops: ['wheat', 'rice', 'maize'] })
     if (p.endsWith('/predict')) return json(route, 200, PREDICTION)
+    if (p.endsWith('/summary')) {
+      return json(route, 200, { farm_id: 'x', predicted_yield: PREDICTION.predicted_yield,
+                                unit: 't/ha', model_used: PREDICTION.model_used,
+                                predicted_at: '2026-02-20T00:00:00Z', alerts: [], growth: null })
+    }
     if (p.endsWith('/timeseries')) {
       return json(route, 200, { farm_id: 'x', count: 12, series: series(), feature_geometry: 'point',
                                 area_hectares: 2, area_assumed: false, mask: null })
