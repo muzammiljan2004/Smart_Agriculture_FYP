@@ -38,6 +38,10 @@
 const BY_CONSTRAINT = {
   farms_farmer_name_len: 'The farmer name must be between 1 and 120 characters.',
   farms_area_hectares_check: 'Area must be greater than 0 and no more than 10,000 hectares.',
+  farms_area_ha_range: 'The field must be between 0.05 and 500 hectares.',
+  farms_polygon_in_punjab: 'The field boundary must be inside Punjab.',
+  farms_polygon_valid: 'The field boundary crosses itself or has too many corners. Redraw it.',
+  farms_boundary_consistent: 'The field boundary could not be saved. Redraw it and try again.',
   farms_gps_lat_check: 'Latitude must be between -90 and 90.',
   farms_gps_lng_check: 'Longitude must be between -180 and 180.',
   farms_crop_type_check: 'That crop is not one the platform models yet.',
@@ -116,6 +120,12 @@ export function dbError(err, fallback = 'That could not be saved.') {
     case 'PGRST301':
     case '401':
       return 'Your session has expired. Sign in again.'
+    // set_farm_boundary raises these with messages written for the farmer
+    // (supabase/migrations/20261204130000_field_boundaries.sql), and they
+    // carry no schema detail, so they are shown as they are.
+    case '22023':   // invalid_parameter_value: the boundary failed a check
+    case 'P0002':   // no_data_found: not this account's farm
+      return err.message || fallback
     case '23P01':   // exclusion_violation
       return 'That conflicts with an existing record.'
     default:

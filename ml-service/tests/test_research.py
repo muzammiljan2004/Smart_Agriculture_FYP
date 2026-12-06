@@ -379,5 +379,66 @@ check(_bucket(0.9) == "low" and _bucket(2.0) == "moderate"
 check(_bucket(1.5) == "moderate", "an edge value falls in the upper bucket")
 check(len({n for _, n in BUCKETS}) == 4, "four distinct bucket names")
 
+print("\nXGBoost and LSTM train, and survive the artefact round-trip")
+import io as _io, tempfile as _tf, joblib as _jl  # noqa: E401,E402
+from app.research import SEQUENCE_COLUMNS, TRAINABLE, _fit, _load_matrix  # noqa: E402
+_rng = np.random.default_rng(0)
+_hdr = ["district", "season", "crop", "actual_yield", "prod_ndvi", "prod_evi", "prod_ndwi",
+        "prod_savi", "prod_nbr", *SEQUENCE_COLUMNS]
+_lines = [",".join(_hdr)]
+for i in range(60):
+    v = _rng.uniform(0.1, 0.8, len(_hdr) - 4)
+    _lines.append(",".join([f"d{i % 6}", "2020-21", "wheat" if i % 2 else "rice",
+                            f"{2 + 3 * v[0]:.3f}", *(f"{x:.3f}" for x in v)]))
+with _tf.TemporaryDirectory() as _d:
+    _seq = Path(_d) / "seq.csv"
+    _seq.write_text("\n".join(_lines), encoding="utf-8")
+    _flat = Path(_d) / "flat.csv"
+    _flat.write_text("\n".join(",".join(l.split(",")[:9]) for l in _lines), encoding="utf-8")
+    try:
+        _load_matrix(_flat, None, sequence=True)
+        check(False, "LSTM refuses a file without the sequence columns")
+    except DatasetInvalid as e:
+        check("sequence" in str(e), "LSTM refuses a file without the sequence columns")
+    for _mt, _cfg in (("XGBoost", {"n_estimators": 20}), ("LSTM", {"epochs": 10, "hidden_size": 8})):
+        _X, _y, _f = _load_matrix(_seq, None, sequence=_mt == "LSTM")
+        _m = _fit(_mt, _X, _y, _cfg, _f)
+        _buf = _io.BytesIO(); _jl.dump({"model": _m}, _buf); _buf.seek(0)
+        _p = _jl.load(_buf)["model"].predict(_X)
+        check(_p.shape == _y.shape and np.allclose(_p, _m.predict(_X)) and np.isfinite(_p).all(),
+              f"{_mt} predicts finite values, identical after save/load")
+_js = (Path(__file__).resolve().parents[2] / "frontend" / "src" / "research" / "lib"
+       / "access.js").read_text(encoding="utf-8")
+check(all(f"'{t}'" in _js.split("export const TRAINABLE")[1].split("\n")[0] for t in TRAINABLE),
+      "the browser's TRAINABLE list matches the server's")
+
+print("\nseason splits never test on a season they trained on")
+from app.research import HOLDOUT_SEASONS, SPLIT_MODES, _folds  # noqa: E402
+from scripts.train_real import TEST_SEASONS  # noqa: E402
+check(set(HOLDOUT_SEASONS) == set(TEST_SEASONS), "holdout seasons match the production split")
+_s = np.array(["2019-20", "2020-21", "2021-22", "2022-23", "2023-24"] * 8)
+_syn = np.arange(len(_s)) >= 30          # last 10 rows synthetic, across seasons
+_meta = {"season": _s, "synthetic": _syn}
+(_tr, _te), = _folds("season_holdout", len(_s), _meta, 0.8)[0]
+check(set(_s[_te]) <= set(HOLDOUT_SEASONS) and not _syn[_te].any(),
+      "season holdout scores only real rows of the holdout seasons")
+check(not set(_s[_tr]) & set(HOLDOUT_SEASONS),
+      "season holdout trains on no holdout-season row, synthetic ones included")
+_lf, _ = _folds("loso", len(_s), _meta, 0.8)
+_scored = np.concatenate([te for _, te in _lf])
+check(sorted(_scored.tolist()) == np.where(~_syn)[0].tolist(),
+      "leave-one-season-out scores every real row exactly once")
+check(all(not set(_s[tr]) & set(_s[te]) for tr, te in _lf),
+      "no fold trains on the season it scores")
+(_rtr, _rte), = _folds("random", len(_s), _meta, 0.8)[0]
+check(not _syn[_rte].any(), "the random split never scores a synthetic row")
+try:
+    _folds("season_holdout", 4, {"season": np.array(["2019-20"] * 4),
+                                 "synthetic": np.zeros(4, bool)}, 0.8)
+    check(False, "a single-season run refuses the season holdout with a reason")
+except DatasetInvalid as e:
+    check("season filter" in str(e), "a single-season run refuses the season holdout with a reason")
+check(all(f"value: '{m}'" in ui for m in SPLIT_MODES), "the browser offers every split mode")
+
 print(f"\n{'ALL CHECKS PASSED' if not FAILS else str(len(FAILS)) + ' CHECK(S) FAILED'}")
 sys.exit(1 if FAILS else 0)

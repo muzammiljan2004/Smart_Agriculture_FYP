@@ -5,8 +5,9 @@
  * THIS IS NOT AN INJECTION TEST, because there is nothing to test. Every read
  * and write in this project goes through PostgREST, which parameterises values
  * and generates the SQL itself; the application code contains no raw SQL, no
- * .rpc(), and no user value interpolated into a filter string. The checks below
- * assert that second claim mechanically, so it cannot quietly stop being true.
+ * .rpc() except to functions on a reviewed list (each checked below for
+ * dynamic SQL), and no user value interpolated into a filter string. The
+ * checks below assert that mechanically, so it cannot quietly stop being true.
  *
  * What the checks mostly cover is the consequence of the input bounds added in
  * 20261006120000_input_length_bounds.sql: when one of them fires, PostgREST
@@ -88,6 +89,23 @@ for (const payload of ["' OR 1=1 --", "'; DROP TABLE farms; --", "1' UNION SELEC
 check(!/\bsanitiz|\bescapeSql|stripQuotes|blacklist|blocklist/i.test(src),
   'no hand-rolled SQL sanitiser exists to be trusted by mistake')
 
+// Postgres functions the browser may call through .rpc(). Each is read out of
+// the migrations and must not EXECUTE a string or build one with format():
+// that is the dynamic-SQL route the original blanket ban on .rpc() closed.
+const REVIEWED_RPCS = ['set_farm_boundary']
+const migDir = resolve(root, '..', 'supabase', 'migrations')
+const migrations = readdirSync(migDir).map((n) => readFileSync(join(migDir, n), 'utf8')).join('\n')
+console.log('\nreviewed rpc functions build no dynamic SQL')
+for (const name of REVIEWED_RPCS) {
+  const at = migrations.indexOf(`create or replace function public.${name}(`)
+  check(at >= 0, `${name} is defined in a migration`)
+  const head = migrations.slice(at, migrations.indexOf('$$', at))
+  const open = migrations.indexOf('$$', at) + 2
+  const body = migrations.slice(open, migrations.indexOf('$$', open)).replace(/--.*$/gm, '')
+  check(!/\bexecute\b|\bformat\s*\(/i.test(body), `${name} contains no EXECUTE or format()`)
+  check(/security invoker/i.test(head), `${name} runs as the caller (security invoker)`)
+}
+
 console.log('\nno code path builds SQL from a string')
 const walk = (d) => readdirSync(d).flatMap((f) => {
   const p = join(d, f)
@@ -99,7 +117,11 @@ for (const f of sources) {
   const text = code(readFileSync(f, 'utf8'))
   const rel = f.slice(root.length + 1)
   // .rpc() reaches a Postgres function, which CAN build dynamic SQL inside.
-  check(!/\.rpc\s*\(/.test(text), `${rel} calls no .rpc()`)
+  // Only functions on REVIEWED_RPCS may be called, each by a literal name;
+  // their bodies are checked for dynamic SQL above.
+  const calls = [...text.matchAll(/\.rpc\s*\(\s*(['"]?)(\w*)\1/g)]
+  check(calls.every((m) => m[1] && REVIEWED_RPCS.includes(m[2])),
+    `${rel} calls only reviewed .rpc() functions, by literal name`)
   // PostgREST's .or() and .filter() take a RAW filter string. A template
   // literal there is the one place in this stack where user input could change
   // the shape of a query rather than only its values.

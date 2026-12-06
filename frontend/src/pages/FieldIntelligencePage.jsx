@@ -1,5 +1,6 @@
 import { INDEX_META, fmtDate, title } from '../lib/format'
 import FarmMap from '../components/FarmMap'
+import FieldBoundaryCard from '../components/FieldBoundary'
 import { Badge, Card, CardHead, IndexBar, NotWired, PageHead, Skeleton } from '../components/ui'
 import { PredictionGate } from '../components/panels'
 
@@ -92,7 +93,7 @@ function ImageryTable({ series, error }) {
   )
 }
 
-export default function FieldIntelligencePage({ farm, data, tab = 'indices', onTab }) {
+export default function FieldIntelligencePage({ farm, data, tab = 'indices', onTab, onFarmUpdated }) {
   const { pred, err, series, seriesErr, fetching, refreshImagery } = data
   const obs = series?.series?.length ?? 0
 
@@ -138,7 +139,9 @@ export default function FieldIntelligencePage({ farm, data, tab = 'indices', onT
             <div className="flex flex-wrap items-baseline justify-between gap-2 px-6 pb-4 pt-6">
               <h3 className="font-display text-lg font-semibold">Satellite map</h3>
               <span className="text-xs text-muted">
-                {title(farm.crop_type)} · {farm.area_hectares ?? 1} ha
+                {title(farm.crop_type)} · {farm.area_ha != null
+                  ? `${Number(farm.area_ha).toFixed(2)} ha drawn`
+                  : `${farm.area_hectares ?? 1} ha`}
               </span>
             </div>
             <FarmMap farms={farm} height="h-[34rem]" />
@@ -169,18 +172,7 @@ export default function FieldIntelligencePage({ farm, data, tab = 'indices', onT
               </div>
             </Card>
 
-            <Card>
-              <CardHead title="Sampled footprint" />
-              <div className="mt-3">
-                <p className="text-sm text-muted">
-                  The gold circle is the exact geometry the indices are reduced over: a circle of
-                  the farm's own area centred on its pin, the same shape
-                  <code className="mx-1 rounded bg-leaf-50 px-1 py-0.5 text-xs">app/field.py</code>
-                  builds. It is not a drawn field boundary — the database stores a point and an
-                  area, not a polygon.
-                </p>
-              </div>
-            </Card>
+            <FieldBoundaryCard farm={farm} onSaved={onFarmUpdated} />
           </div>
         </div>
       )}

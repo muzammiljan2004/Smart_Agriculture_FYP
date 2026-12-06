@@ -187,6 +187,22 @@ export default function YieldPredictionPage({ farm, data }) {
                 </div>
 
                 <div className="mt-7 flex flex-wrap gap-x-12 gap-y-4">
+                  {/* Total on the EFFECTIVE area for a drawn field -- the crop
+                      pixels actually read -- and on the entered area for a pin. */}
+                  {pred.area?.total_yield_t != null && (
+                    <div>
+                      <p className="text-xs uppercase tracking-wide text-muted">Estimated production</p>
+                      <p className="tnum mt-1 text-2xl font-semibold">
+                        {pred.area.total_yield_t} t
+                        <span className="ml-2 text-sm font-normal text-muted">
+                          over {Number(pred.area.basis_ha).toFixed(2)} ha
+                          {pred.area.basis === 'effective'
+                            ? ` used of ${Number(pred.area.drawn_ha).toFixed(2)} ha drawn`
+                            : ' as entered'}
+                        </span>
+                      </p>
+                    </div>
+                  )}
                   {pred.district_average != null && (
                     <div>
                       <p className="text-xs uppercase tracking-wide text-muted">

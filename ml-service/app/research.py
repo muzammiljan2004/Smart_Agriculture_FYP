@@ -97,25 +97,22 @@ SOIL_COLUMNS = ("ph", "clay_pct", "silt_pct", "sand_pct", "bulk_dens", "water_33
 
 # WHICH MODEL TYPES CAN ACTUALLY BE TRAINED HERE.
 #
-# scikit-learn is the only ML library in requirements.txt, so RandomForest is
-# the only entry that works today. The other three are listed because the brief
-# and the portal both offer all four, and a type that is offered must fail with
-# a reason rather than a traceback.
-#
-# TODO(models): XGBoost needs `xgboost` (sklearn-compatible, so it drops into
-# `_fit_sklearn` with no other change). CNN and LSTM need tensorflow or torch
-# plus a sequence-shaped feature builder -- that is the per-date observation
-# format from experimental/temporal_features, not this flat matrix.
-TRAINABLE = {"RandomForest"}
+# CNN is still offered by the portal but not wired up, so it fails with a
+# reason rather than a traceback.
+TRAINABLE = {"RandomForest", "XGBoost", "LSTM"}
 MODEL_REQUIREMENTS = {
-    "XGBoost": "the `xgboost` package is not installed in this environment",
-    "CNN": "no deep-learning backend is installed (needs tensorflow or torch) "
-           "and CNN training needs the per-date sequence format, not the flat "
-           "feature matrix this endpoint builds",
-    "LSTM": "no deep-learning backend is installed (needs tensorflow or torch) "
-            "and LSTM training needs the per-date sequence format, not the flat "
-            "feature matrix this endpoint builds",
+    "CNN": "CNN training is not implemented; use LSTM for the in-season "
+           "sequence, or RandomForest / XGBoost for the flat features",
 }
+
+# THE SEQUENCE AN LSTM READS: the season cut into five consecutive stages, the
+# mean of each index per stage. These are the `{index}_q{k}_mean` columns of
+# experimental/temporal_features/training_data_temporal_experiment.csv. A flat
+# file has no time axis, and an LSTM over a single step is just a slower
+# dense network, so LSTM training refuses a file without them.
+SEQUENCE_STEPS = 5
+SEQUENCE_COLUMNS = tuple(f"{c}_q{k}_mean"
+                         for k in range(1, SEQUENCE_STEPS + 1) for c in INDEX_COLUMNS)
 
 
 class DatasetInvalid(Exception):
@@ -311,8 +308,18 @@ def _now() -> str:
 
 def _load_matrix(path: Path,
                  scope: dict[str, str] | None = None,
-                 ) -> tuple[np.ndarray, np.ndarray, list[str]]:
+                 sequence: bool = False,
+                 with_meta: bool = False,
+                 ):
     """Read a dataset CSV into (X, y, feature_names).
+
+    `with_meta=True` adds a fourth item, {"season": [...], "synthetic": [...]}
+    per row, which the season splits need. `synthetic` is True where the file's
+    `data_source` column says so; files without that column are all real.
+
+    `sequence=True` appends SEQUENCE_COLUMNS (the LSTM's input) and refuses a
+    file that lacks them. Off by default, so RandomForest and XGBoost keep
+    exactly the feature set they had.
 
     `scope` is {csv_column: lowercase_label} from `_scope_of`, and rows that do
     not match EVERY entry are dropped before anything is fitted. A scope naming
@@ -380,9 +387,20 @@ def _load_matrix(path: Path,
     feats += [f"crop_{c}" for c in crops_present]
     feats += [c for c in WEATHER_COLUMNS if c in cols]
     feats += [c for c in SOIL_COLUMNS if c in cols]
+    if sequence:
+        missing = [c for c in SEQUENCE_COLUMNS if c not in cols]
+        if missing:
+            raise DatasetInvalid(
+                f"LSTM needs the in-season sequence columns ({', '.join(SEQUENCE_COLUMNS[:5])} "
+                f"... through q{SEQUENCE_STEPS}); {path.name} is missing {len(missing)} of them. "
+                "Upload the temporal experiment dataset "
+                "(training_data_temporal_experiment.csv), which carries them.")
+        feats += list(SEQUENCE_COLUMNS)
 
     X: list[list[float]] = []
     y: list[float] = []
+    seasons: list[str] = []
+    synthetic: list[bool] = []
     for row in rows:
         low = {(k or "").strip().lower(): v for k, v in row.items()}
         tgt = (low.get(at[TARGET_COLUMN]) or "").strip()
@@ -410,6 +428,8 @@ def _load_matrix(path: Path,
             continue
         X.append(vec)
         y.append(target)
+        seasons.append((low.get("season") or "").strip())
+        synthetic.append((low.get("data_source") or "").strip().lower() == "synthetic")
 
     if not X:
         raise DatasetInvalid(f"{path.name} has no rows with a usable {TARGET_COLUMN}.")
@@ -423,21 +443,84 @@ def _load_matrix(path: Path,
     med = np.nanmedian(Xa, axis=0)
     med = np.where(np.isnan(med), 0.0, med)
     Xa = np.where(np.isnan(Xa), med, Xa)
+    if with_meta:
+        return Xa, np.asarray(y, dtype=float), feats, {
+            "season": np.asarray(seasons), "synthetic": np.asarray(synthetic, dtype=bool)}
     return Xa, np.asarray(y, dtype=float), feats
+
+
+# HOW A TRAINING RUN IS SCORED. Season-based by default, because a random row
+# split leaves the test rows' own season in training (through other districts
+# and crops of the same year), so the model is told that year's conditions --
+# something it never has when predicting a season before its yields exist.
+#
+#   season_holdout  test on HOLDOUT_SEASONS, train on the rest. The same split
+#                   as scripts/train_real.py, so the number is comparable to
+#                   the production model's.
+#   loso            leave-one-season-out: one fit per season, every season
+#                   scored by a model that never saw it. The saved model is a
+#                   final fit on all rows.
+#   random          shuffled rows by train_split. Kept for old runs only.
+#
+# Synthetic rows (data_source = synthetic) are only ever TRAINED on: they are
+# never scored, and those labelled with a test season are dropped from that
+# fold's training too, since they may be derived from its real rows.
+SPLIT_MODES = ("season_holdout", "loso", "random")
+HOLDOUT_SEASONS = ("2021-22", "2022-23")   # = scripts/train_real.TEST_SEASONS
+
+
+def _folds(mode: str, n: int, meta: dict, ratio: float):
+    """[(train_idx, test_idx), ...] plus a one-line description of the split."""
+    season, syn = meta["season"], meta["synthetic"]
+    real = ~syn
+    if mode == "random":
+        tr, te = _random_idx(n, ratio)
+        te = te[real[te]]
+        if len(te) == 0:
+            raise DatasetInvalid("The random test half has no real (non-synthetic) rows to score.")
+        return [(tr, te)], f"random rows, ratio {ratio}"
+
+    if (season == "").any():
+        raise DatasetInvalid(
+            "A season split needs a `season` value on every row; this file has rows "
+            "without one. Add the column, or choose the random split.")
+    if mode == "season_holdout":
+        held = np.isin(season, HOLDOUT_SEASONS)
+        tr, te = np.where(~held)[0], np.where(held & real)[0]
+        if len(te) == 0 or len(tr) == 0:
+            raise DatasetInvalid(
+                f"Season holdout trains on every season except {', '.join(HOLDOUT_SEASONS)} "
+                f"and tests on those; these rows have {len(tr)} to train on and {len(te)} "
+                "real rows to test. A run scoped to one season cannot be split by season; "
+                "remove the season filter or choose the random split.")
+        return [(tr, te)], f"season holdout: test {', '.join(HOLDOUT_SEASONS)}"
+
+    if mode == "loso":
+        folds = [(np.where(season != s)[0], np.where((season == s) & real)[0])
+                 for s in sorted(set(season))]
+        folds = [(tr, te) for tr, te in folds if len(tr) and len(te)]
+        if len(folds) < 2:
+            raise DatasetInvalid("Leave-one-season-out needs real rows from at least two seasons.")
+        return folds, f"leave-one-season-out over {len(folds)} seasons"
+
+    raise DatasetInvalid(f"split_mode must be one of {', '.join(SPLIT_MODES)}, got {mode!r}.")
 
 
 def _split(X, y, ratio: float, seed: int = 42):
     """Deterministic shuffle split. Seeded so a re-run of the same config on
     the same dataset_version reproduces the same numbers -- which is the whole
     point of pinning a dataset_version in the first place."""
-    n = len(y)
-    rng = np.random.default_rng(seed)
-    order = rng.permutation(n)
+    tr, te = _random_idx(len(y), ratio, seed)
+    return X[tr], X[te], y[tr], y[te]
+
+
+def _random_idx(n: int, ratio: float, seed: int = 42):
+    order = np.random.default_rng(seed).permutation(n)
     cut = max(1, int(round(n * ratio)))
     tr, te = order[:cut], order[cut:]
     if len(te) == 0:  # tiny dataset: keep one row back rather than scoring on train
         tr, te = order[:-1], order[-1:]
-    return X[tr], X[te], y[tr], y[te]
+    return tr, te
 
 
 # ------------------------------------------------------------------ metrics
@@ -566,12 +649,115 @@ def _bounded_int(config: dict, key: str, default: int, lo: int, hi: int) -> int:
     return v
 
 
-def _fit_sklearn(model_type: str, X, y, config: dict):
-    """Fit one of the sklearn-API models. RandomForest today; XGBoost drops in
-    here unchanged once the package is installed."""
-    from sklearn.ensemble import RandomForestRegressor
+class SequenceLSTM:
+    """LSTM over the five season stages, plus the static features (crop
+    one-hot, weather, soil) joined after the recurrent layer.
 
+    sklearn-shaped -- fit(X, y) / predict(X) on the flat matrix, columns named
+    by `feats` -- so training, evaluation and the artefact format need no LSTM
+    special case. Weights are kept as numpy arrays, so the pickle does not
+    depend on the torch version that wrote it.
+
+    Target is log1p(yield): yields span 0.7 to 65 t/ha, and squared error on
+    the raw scale would spend the whole fit on sugarcane.
+    """
+
+    def __init__(self, feats, hidden_size=32, epochs=300, seed=42):
+        self.feats, self.hidden_size, self.epochs, self.seed = list(feats), hidden_size, epochs, seed
+
+    def _split(self, X):
+        seq_ix = [self.feats.index(c) for c in SEQUENCE_COLUMNS]
+        st_ix = [i for i in range(len(self.feats)) if i not in set(seq_ix)]
+        # columns are step-major (q1 ndvi..nbr, q2 ...), so this reshape is (n, steps, indices)
+        seq = X[:, seq_ix].reshape(len(X), SEQUENCE_STEPS, len(INDEX_COLUMNS))
+        return seq, X[:, st_ix]
+
+    def _net(self, n_static):
+        import torch
+        from torch import nn
+
+        h = self.hidden_size
+
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lstm = nn.LSTM(len(INDEX_COLUMNS), h, batch_first=True)
+                self.head = nn.Sequential(nn.Linear(h + n_static, 64), nn.ReLU(), nn.Linear(64, 1))
+
+            def forward(self, seq, static):
+                _, (hn, _) = self.lstm(seq)
+                return self.head(torch.cat([hn[-1], static], dim=1)).squeeze(1)
+
+        return Net()
+
+    def fit(self, X, y):
+        import torch
+
+        torch.manual_seed(self.seed)
+        rng = np.random.default_rng(self.seed)
+        seq, st = self._split(np.asarray(X, float))
+        self.seq_mu, self.seq_sd = seq.mean((0, 1)), seq.std((0, 1)) + 1e-6
+        self.st_mu, self.st_sd = st.mean(0), np.where(st.std(0) > 0, st.std(0), 1.0)
+        t = np.log1p(np.clip(np.asarray(y, float), 0, None))
+        self.y_mu, self.y_sd = t.mean(), t.std() + 1e-6
+        # Predictions are capped to the trained yield range: an input unlike any
+        # training row can drive the output far outside it, and expm1 of that
+        # overflowed to inf (seen on one leave-one-season-out fold).
+        self.t_lo, self.t_hi = float(t.min()), float(t.max())
+
+        S = torch.tensor((seq - self.seq_mu) / self.seq_sd, dtype=torch.float32)
+        F = torch.tensor((st - self.st_mu) / self.st_sd, dtype=torch.float32)
+        T = torch.tensor((t - self.y_mu) / self.y_sd, dtype=torch.float32)
+
+        # 10% of the TRAIN half held back for early stopping; the test half
+        # is never seen here.
+        order = rng.permutation(len(T))
+        n_val = max(1, len(T) // 10)
+        va, tr = order[:n_val], order[n_val:]
+
+        net = self._net(F.shape[1])
+        opt = torch.optim.Adam(net.parameters(), lr=1e-3, weight_decay=1e-4)
+        loss_fn = torch.nn.MSELoss()
+        best, best_state, patience = float("inf"), None, 0
+        for _ in range(self.epochs):
+            net.train()
+            for b in np.array_split(rng.permutation(tr), max(1, len(tr) // 64)):
+                opt.zero_grad()
+                loss_fn(net(S[b], F[b]), T[b]).backward()
+                opt.step()
+            net.eval()
+            with torch.no_grad():
+                v = loss_fn(net(S[va], F[va]), T[va]).item()
+            if v < best - 1e-5:
+                best, patience = v, 0
+                best_state = {k: p.detach().clone() for k, p in net.state_dict().items()}
+            else:
+                patience += 1
+                if patience >= 30:
+                    break
+        net.load_state_dict(best_state)
+        self.state = {k: p.numpy() for k, p in best_state.items()}
+        self.n_static = F.shape[1]
+        return self
+
+    def predict(self, X):
+        import torch
+
+        net = self._net(self.n_static)
+        net.load_state_dict({k: torch.tensor(v) for k, v in self.state.items()})
+        net.eval()
+        seq, st = self._split(np.asarray(X, float))
+        with torch.no_grad():
+            out = net(torch.tensor((seq - self.seq_mu) / self.seq_sd, dtype=torch.float32),
+                      torch.tensor((st - self.st_mu) / self.st_sd, dtype=torch.float32)).numpy()
+        lo, hi = getattr(self, "t_lo", -np.inf), getattr(self, "t_hi", np.inf)  # pre-cap artefacts
+        return np.expm1(np.clip(out * self.y_sd + self.y_mu, lo, hi))
+
+
+def _fit(model_type: str, X, y, config: dict, feats: list[str]):
+    """Fit one model type. Every branch returns an object with .predict(X)."""
     if model_type == "RandomForest":
+        from sklearn.ensemble import RandomForestRegressor
         return RandomForestRegressor(
             n_estimators=_bounded_int(config, "n_estimators", 500, 10, 2000),
             max_depth=_bounded_int(config, "max_depth", 25, 2, 60),
@@ -579,7 +765,33 @@ def _fit_sklearn(model_type: str, X, y, config: dict):
             n_jobs=-1,
         ).fit(X, y)
 
-    raise DatasetInvalid(f"{model_type} has no sklearn fitter wired up.")
+    if model_type == "XGBoost":
+        from sklearn.compose import TransformedTargetRegressor
+        from xgboost import XGBRegressor
+        # Fitted on log1p(yield). On raw t/ha, boosting spends its capacity on
+        # sugarcane and potato (25-65 t/ha) and wrecks the 1-3 t/ha crops:
+        # leave-one-season-out R2 within rice was -7.3 while the pooled score
+        # still read 0.91. On the log scale, mean per-crop R2 went -1.01 -> 0.18.
+        return TransformedTargetRegressor(regressor=XGBRegressor(
+            n_estimators=_bounded_int(config, "n_estimators", 500, 10, 2000),
+            # 6, not the forest's 25: boosted trees are shallow by design, and
+            # deep ones memorise these few thousand rows.
+            max_depth=_bounded_int(config, "max_depth", 6, 2, 60),
+            learning_rate=0.05,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            random_state=42,
+            n_jobs=-1,
+        ), func=np.log1p, inverse_func=np.expm1).fit(X, np.clip(y, 0, None))
+
+    if model_type == "LSTM":
+        return SequenceLSTM(
+            feats,
+            hidden_size=_bounded_int(config, "hidden_size", 32, 4, 256),
+            epochs=_bounded_int(config, "epochs", 300, 10, 2000),
+        ).fit(X, y)
+
+    raise DatasetInvalid(f"{model_type} has no fitter wired up.")
 
 
 def _next_version_label(model_type: str) -> str:
@@ -638,21 +850,27 @@ def _run_training(run: dict) -> dict:
     _log(run_id, f"loading {path.name}"
           + (" scoped to " + ", ".join(f"{k}={v}" for k, v in scope.items())
              if scope else " (no scope filter: every row in the file)"))
-    X, y, feats = _load_matrix(path, scope)
+    X, y, feats, meta = _load_matrix(path, scope, sequence=model_type == "LSTM", with_meta=True)
     _log(run_id, f"{len(y)} rows, {len(feats)} features: {', '.join(feats)}")
+    if meta["synthetic"].any():
+        _log(run_id, f"{int(meta['synthetic'].sum())} synthetic rows: used for training only, "
+                     "never scored")
 
-    # Range-checked already; the cast is guarded too, because a non-numeric
-    # train_split in the client-written run_config would otherwise surface as a
-    # bare "could not convert string to float" with no indication of which field.
-    raw_ratio = config.get("train_split", 0.8)
-    try:
-        ratio = float(raw_ratio)
-    except (TypeError, ValueError):
-        raise DatasetInvalid(f"train_split must be a number, got {raw_ratio!r}.") from None
-    if not 0.1 <= ratio <= 0.95:
-        raise DatasetInvalid(f"train_split must be between 0.1 and 0.95, got {ratio}.")
-    Xtr, Xte, ytr, yte = _split(X, y, ratio)
-    _log(run_id, f"split {len(ytr)} train / {len(yte)} test (ratio {ratio})")
+    mode = str(config.get("split_mode") or "season_holdout").lower()
+    ratio = 0.8
+    if mode == "random":
+        # The cast is guarded, because a non-numeric train_split in the
+        # client-written run_config would otherwise surface as a bare "could
+        # not convert string to float" with no indication of which field.
+        raw_ratio = config.get("train_split", 0.8)
+        try:
+            ratio = float(raw_ratio)
+        except (TypeError, ValueError):
+            raise DatasetInvalid(f"train_split must be a number, got {raw_ratio!r}.") from None
+        if not 0.1 <= ratio <= 0.95:
+            raise DatasetInvalid(f"train_split must be between 0.1 and 0.95, got {ratio}.")
+    folds, split_desc = _folds(mode, len(y), meta, ratio)
+    _log(run_id, f"split: {split_desc}")
 
     parent = run.get("parent_model_run_id")
     if parent:
@@ -664,13 +882,35 @@ def _run_training(run: dict) -> dict:
         _log(run_id, f"retrain: lineage recorded from parent {parent[:8]}, "
                      "refitting from scratch on the selected dataset")
 
-    _log(run_id, f"fitting {model_type} ...")
-    model = _fit_sklearn(model_type, Xtr, ytr, config)
-    pred = model.predict(Xte)
+    from sklearn.metrics import r2_score
+
+    te_all, pred_all, per_season = [], [], {}
+    for k, (tr, te) in enumerate(folds, 1):
+        _log(run_id, f"fitting {model_type} on {len(tr)} rows, scoring {len(te)}"
+                     + (f" (fold {k}/{len(folds)})" if len(folds) > 1 else "") + " ...")
+        model = _fit(model_type, X[tr], y[tr], config, feats)
+        p = model.predict(X[te])
+        te_all.append(te)
+        pred_all.append(p)
+        for s in sorted(set(meta["season"][te])):
+            m = meta["season"][te] == s
+            if s and m.sum() >= 2:
+                per_season[str(s)] = round(float(r2_score(y[te][m], p[m])), 4)
+    te_idx = np.concatenate(te_all)
+    yte, pred = y[te_idx], np.concatenate(pred_all)
+    n_train = len(folds[0][0])
+    if len(folds) > 1:
+        # Every season was scored by a model that never saw it; the model that
+        # is SAVED is fitted on all rows, as the scores describe this recipe.
+        _log(run_id, f"final fit on all {len(y)} rows for the saved artefact ...")
+        model = _fit(model_type, X, y, config, feats)
+        n_train = len(y)
 
     want = (config.get("output_type") or "regression").lower()
-    report = _report(yte, pred, feats=feats, n_train=len(ytr), n_test=len(yte),
+    report = _report(yte, pred, feats=feats, n_train=n_train, n_test=len(yte),
                      started=started, scope=scope)
+    report["split"] = {"mode": mode, "description": split_desc, "per_season_r2": per_season}
+    report["n_rows"] = int(len(y))   # train + test double-counts under LOSO
     if want == "classification":
         yt = [_bucket(v) for v in yte]
         yp = [_bucket(v) for v in pred]
@@ -692,7 +932,8 @@ def _run_training(run: dict) -> dict:
     )
     _log(run_id, f"saved {label} -> {art.name}")
 
-    importances = getattr(model, "feature_importances_", None)
+    # XGBoost sits inside a log-target wrapper; its importances are on the inner model.
+    importances = getattr(getattr(model, "regressor_", model), "feature_importances_", None)
     cfg = dict(config)
     cfg["artifact"] = str(art.relative_to(MODEL_DIR.parents[2]))
     cfg["feature_names"] = feats
@@ -737,12 +978,21 @@ def _run_evaluation(run: dict) -> dict:
     if scope:
         _log(run_id, "scoped to "
              + ", ".join(f"{k}={v}" for k, v in scope.items()))
-    X, y, feats = _load_matrix(path, scope)
-    _log(run_id, f"evaluating {len(selected)} model(s) on {len(y)} rows from {path.name}")
-
     versions = (db().table("model_runs")
                 .select("id,version_label,model_type,status,run_config")
                 .in_("id", selected).eq("run_kind", "training").execute().data or [])
+    # Load the sequence block only when a selected model was trained on it, so
+    # an all-forest comparison reports the same feature list as before.
+    wants_seq = any(v["model_type"] == "LSTM" for v in versions)
+    try:
+        X, y, feats = _load_matrix(path, scope, sequence=wants_seq)
+    except DatasetInvalid:
+        if not wants_seq:
+            raise
+        # No sequence columns: the LSTMs are skipped below by the name check,
+        # and the other models are still scored.
+        X, y, feats = _load_matrix(path, scope)
+    _log(run_id, f"evaluating {len(selected)} model(s) on {len(y)} rows from {path.name}")
     found = {v["id"] for v in versions}
     for missing in set(selected) - found:
         _log(run_id, f"skipped {missing[:8]}: not a training row")

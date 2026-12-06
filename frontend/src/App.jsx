@@ -46,10 +46,18 @@ export default function App() {
     // No .eq('owner_id', ...) on purpose: the RLS select policy already
     // restricts this to the caller's own farms. Filtering client-side would be
     // decoration -- the database is what enforces it.
-    const { data, error } = await supabase
+    // polygon_geojson is the computed field that returns a drawn boundary as
+    // GeoJSON (20261204130000_field_boundaries.sql). Until that migration is
+    // applied the column does not exist, so fall back to the plain select
+    // rather than showing every farmer the "register your first farm" screen.
+    let { data, error } = await supabase
       .from('farms')
-      .select('*')
+      .select('*, polygon_geojson')
       .order('created_at', { ascending: false })
+    if (error && /polygon_geojson/.test(error.message || '')) {
+      ({ data, error } = await supabase.from('farms').select('*')
+        .order('created_at', { ascending: false }))
+    }
     if (error) console.error(error)
     setFarms(data ?? [])
     // Keep the current selection if it still exists; otherwise fall back to
@@ -117,7 +125,7 @@ export default function App() {
         return <YieldPredictionPage farm={selected} data={data} />
       case 'field':
         return <FieldIntelligencePage farm={selected} data={data} tab={tab ?? 'indices'}
-                                      onTab={(t) => setTab(t)} />
+                                      onTab={(t) => setTab(t)} onFarmUpdated={loadFarms} />
       case 'alerts':
         return <AlertsPage farms={farms} />
       case 'reports':

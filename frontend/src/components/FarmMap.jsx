@@ -1,5 +1,5 @@
-import { Fragment } from 'react'
-import { MapContainer, TileLayer, Marker, Popup, Circle, LayersControl } from 'react-leaflet'
+import { Fragment, useEffect } from 'react'
+import { MapContainer, TileLayer, Marker, Popup, Circle, GeoJSON, LayersControl, useMap } from 'react-leaflet'
 import L from 'leaflet'
 import markerIcon from 'leaflet/dist/images/marker-icon.png'
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png'
@@ -33,6 +33,16 @@ L.Icon.Default.mergeOptions({
  * screen is the boundary the indices were sampled from.
  */
 export const radiusOf = (ha) => Math.sqrt((Number(ha) || 1) * 10_000 / Math.PI)
+
+/** Fit a single-farm map to its drawn boundary once it is known. */
+function FitBoundary({ geojson }) {
+  const map = useMap()
+  const key = JSON.stringify(geojson)
+  useEffect(() => {
+    if (geojson) map.fitBounds(L.geoJSON(geojson).getBounds(), { padding: [20, 20], maxZoom: 18 })
+  }, [key])   // eslint-disable-line react-hooks/exhaustive-deps
+  return null
+}
 
 /** One or many farms on a satellite basemap.
  *
@@ -84,7 +94,13 @@ export default function FarmMap({
           map as an invisible blocker. */}
       {list.map((f) => (
         <Fragment key={f.id}>
-          {showBoundary && (
+          {/* A drawn boundary is the geometry imagery is read over, so it
+              replaces the circle; a point farm keeps the circle as before. */}
+          {showBoundary && f.polygon_geojson && (
+            <GeoJSON key={JSON.stringify(f.polygon_geojson)} data={f.polygon_geojson}
+                     style={{ color: '#d9a441', weight: 2, fillColor: '#d9a441', fillOpacity: 0.12 }} />
+          )}
+          {showBoundary && !f.polygon_geojson && (
             <Circle
               center={[f.gps_lat, f.gps_lng]}
               radius={radiusOf(f.area_hectares)}
@@ -96,11 +112,13 @@ export default function FarmMap({
               <span className="font-semibold">{f.farmer_name}</span>
               <br />
               {f.district} · {f.crop_type}
-              {f.area_hectares ? ` · ${f.area_hectares} ha` : ''}
+              {f.area_ha != null ? ` · ${Number(f.area_ha).toFixed(2)} ha drawn`
+                : f.area_hectares ? ` · ${f.area_hectares} ha` : ''}
             </Popup>
           </Marker>
         </Fragment>
       ))}
+      {list.length === 1 && list[0].polygon_geojson && <FitBoundary geojson={list[0].polygon_geojson} />}
     </MapContainer>
   )
 }

@@ -23,3 +23,10 @@ fpdf2>=2.8
 # import time without it and names this package itself, so there is no
 # alternative to choose between.
 python-multipart>=0.0.9
+# Researcher portal model types (app/research.py). xgboost is pinned exactly
+# for the same reason as scikit-learn: its artefacts are pickles. torch is not:
+# the LSTM stores its weights as numpy arrays. On Linux, install the CPU build
+# (pip install torch --index-url https://download.pytorch.org/whl/cpu), or pip
+# pulls the multi-gigabyte CUDA wheel.
+xgboost==3.4.1
+torch>=2.6

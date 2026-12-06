@@ -205,8 +205,18 @@ export function RunReport({ run }) {
                 <Fact k="Train / test"
                       v={`${(rep.n_train ?? 0).toLocaleString('en-US')} / `
                          + `${(rep.n_test ?? 0).toLocaleString('en-US')}`
-                         + (run.run_config?.train_split
+                         + (!rep.split && run.run_config?.train_split
                            ? ` (ratio ${run.run_config.train_split})` : '')} />
+                {/* Runs before split_mode existed carry no rep.split: they
+                    were random-row splits, and say so. */}
+                <Fact k="Split"
+                      v={rep.split?.description
+                        ?? (run.run_config?.train_split ? 'random rows (older run)' : '—')} />
+                {rep.split?.per_season_r2 && Object.keys(rep.split.per_season_r2).length > 0 && (
+                  <Fact k="R² per season"
+                        v={Object.entries(rep.split.per_season_r2)
+                          .map(([s, r]) => `${s}: ${f1(r, 3)}`).join(' · ')} />
+                )}
                 {/* The scope the rows were filtered to, so a per-crop run reads
                     as one. Stated either way: "every row" is also a result. */}
                 <Fact k="Scope"

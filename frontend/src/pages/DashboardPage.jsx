@@ -339,7 +339,14 @@ export default function DashboardPage({ farm, data, onNavigate, onAddFarm }) {
           <FarmMap farms={farm} height="h-64" />
           <div className="flex flex-wrap items-baseline justify-between gap-2 px-6 py-4 text-xs text-muted">
             <span>{farm.district} · {Number(farm.gps_lat).toFixed(4)}, {Number(farm.gps_lng).toFixed(4)}</span>
-            <span>Boundary: {farm.area_hectares ?? 1} ha</span>
+            {/* Drawn vs used: the mask drops roads, buildings, trees and edges,
+                and per-field totals are computed on what was actually read. */}
+            <span>
+              {farm.area_ha != null
+                ? <>Drawn {Number(farm.area_ha).toFixed(2)} ha
+                    {pred?.area?.effective_ha != null && <> · used {Number(pred.area.effective_ha).toFixed(2)} ha</>}</>
+                : <>Boundary: {farm.area_hectares ?? 1} ha</>}
+            </span>
           </div>
         </Card>
 

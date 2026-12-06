@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { supabase } from './supabase'
 import LocationPicker from './components/LocationPicker'
+import { useBoundaryState } from './components/BoundaryEditor'
+import { haToAcres, validateBoundary } from './lib/boundary'
 import { dbError } from './lib/dbError'
+import { round5 } from './lib/fieldloc'
 
 // All 34 Punjab districts the pipeline has data for. Must match the CHECK in
 // supabase/migrations/20260927020000_all_punjab_districts.sql, which is itself
@@ -133,6 +136,21 @@ export default function FarmForm({ onCreated, onCancel, chrome = true }) {
   })
   const [err, setErr] = useState(null)
   const [busy, setBusy] = useState(false)
+  // Optional drawn outline. When present it replaces the pin as the farm's
+  // geometry: the pin follows its centroid here, and the database derives
+  // area, centroid and boundary_source from it on save.
+  const boundary = useBoundaryState(null)
+  const check = boundary.boundary ? validateBoundary(boundary.boundary) : null
+  // A farm row that was inserted but whose boundary the RPC then refused.
+  // Pressing save again retries the boundary only, never a second farm.
+  const created = useRef(null)
+
+  useEffect(() => {
+    if (check?.centroid) {
+      setForm((f) => ({ ...f, gps_lat: String(round5(check.centroid.lat)),
+                               gps_lng: String(round5(check.centroid.lng)) }))
+    }
+  }, [check?.centroid?.lat, check?.centroid?.lng])   // eslint-disable-line react-hooks/exhaustive-deps
   // Which crops the model can actually predict. Read from the service rather
   // than hardcoded, so the warning below stays true after every retrain
   // instead of quietly going stale.
@@ -154,8 +172,17 @@ export default function FarmForm({ onCreated, onCancel, chrome = true }) {
 
   async function submit(e) {
     e.preventDefault()
+    if (check && !check.ok) {
+      setErr(check.errors[0])
+      return
+    }
     setBusy(true)
     setErr(null)
+
+    if (created.current) {
+      await saveBoundary(created.current)
+      return
+    }
 
     // owner_id is NOT sent: the column defaults to auth.uid(), which Postgres
     // evaluates from this request's JWT. The RLS insert policy then checks
@@ -185,9 +212,30 @@ export default function FarmForm({ onCreated, onCancel, chrome = true }) {
       .select()
       .single()
 
+    if (error) {
+      setBusy(false)
+      return setErr(dbError(error, 'The farm could not be saved.'))
+    }
+    if (boundary.boundary) {
+      created.current = data
+      await saveBoundary(data)
+      return
+    }
     setBusy(false)
-    if (error) return setErr(dbError(error, 'The farm could not be saved.'))
     onCreated(data)
+  }
+
+  async function saveBoundary(farm) {
+    const { error } = await supabase.rpc('set_farm_boundary',
+      { p_farm_id: farm.id, p_boundary: boundary.boundary })
+    setBusy(false)
+    if (error) {
+      return setErr('Your farm was saved, but its boundary was not: '
+        + dbError(error, 'the boundary could not be saved.')
+        + ' Fix the outline and press save again, or switch to "Pick a point".')
+    }
+    created.current = null
+    onCreated(farm)
   }
 
   return (
@@ -266,25 +314,38 @@ export default function FarmForm({ onCreated, onCancel, chrome = true }) {
           area={form.area_hectares}
           onChange={(lat, lng) => setForm((f) => ({ ...f, gps_lat: lat, gps_lng: lng }))}
           onDistrictHint={(d) => setForm((f) => ({ ...f, district: d }))}
+          boundaryEdit={boundary}
         />
 
         {/* Area sizes the circle the satellite pipeline reduces over. Without
             it every field is assumed to be 1 ha, which for a 10 ha holding
             samples a tenth of the land and calls it the whole farm. */}
-        <label className="mt-5 block text-sm font-medium">
-          Area (hectares)
-          <input
-            type="number" step="0.1" min="0.1" max="10000"
-            value={form.area_hectares} onChange={set('area_hectares')}
-            placeholder="e.g. 2.5"
-            className={`${field} tnum`}
-          />
-        </label>
-        <p className="mt-2 text-xs text-muted">
-          Optional, but it decides how much land around your pin we read.
-          Left blank we assume 1 hectare. 1 acre ≈ 0.4 ha, 1 killa ≈ 0.4 ha,
-          1 murabba ≈ 10 ha.
-        </p>
+        {check?.areaHa != null ? (
+          <p className="mt-5 text-sm">
+            <span className="font-medium">Area</span>{' '}
+            <span className="tnum">
+              {check.areaHa.toFixed(2)} ha ({haToAcres(check.areaHa).toFixed(2)} acres)
+            </span>{' '}
+            <span className="text-xs text-muted">— measured from the boundary you drew.</span>
+          </p>
+        ) : (
+          <>
+            <label className="mt-5 block text-sm font-medium">
+              Area (hectares)
+              <input
+                type="number" step="0.1" min="0.1" max="10000"
+                value={form.area_hectares} onChange={set('area_hectares')}
+                placeholder="e.g. 2.5"
+                className={`${field} tnum`}
+              />
+            </label>
+            <p className="mt-2 text-xs text-muted">
+              Optional, but it decides how much land around your pin we read.
+              Left blank we assume 1 hectare. 1 acre ≈ 0.4 ha, 1 killa ≈ 0.4 ha,
+              1 murabba ≈ 10 ha.
+            </p>
+          </>
+        )}
 
         {/* The three things a farmer knows and no raster does. Salinity in
             particular has no free global layer, and in southern Punjab it is

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Circle, LayersControl, MapContainer, Marker, TileLayer, useMap, useMapEvents } from 'react-leaflet'
 import { radiusOf } from './FarmMap'
 import { inPunjab, nearestDistrict, round5 } from '../lib/fieldloc'
+import { BoundaryDraw, BoundaryStatus } from './BoundaryEditor'
 
 /* Picking a field without typing coordinates.
  *
@@ -47,7 +48,13 @@ function ClickToPlace({ onPick }) {
   return null
 }
 
-export default function LocationPicker({ lat, lng, district, districts, area, onChange, onDistrictHint }) {
+export default function LocationPicker({ lat, lng, district, districts, area, onChange, onDistrictHint,
+                                         boundaryEdit = null }) {
+  // 'point' is the original behaviour. 'draw' swaps the pin and circle for an
+  // outline on the SAME map; boundaryEdit (useBoundaryState) holds it. Going
+  // back to a pin deletes the outline, so what is saved is what is on screen.
+  const [mode, setMode] = useState(boundaryEdit?.boundary ? 'draw' : 'point')
+  const drawing = Boolean(boundaryEdit) && mode === 'draw'
   const [geoState, setGeoState] = useState('idle')   // idle | locating | error
   const [geoErr, setGeoErr] = useState(null)
   const [accuracy, setAccuracy] = useState(null)
@@ -226,10 +233,24 @@ export default function LocationPicker({ lat, lng, district, districts, area, on
         </p>
       )}
 
+      {boundaryEdit && (
+        <div role="radiogroup" aria-label="How to mark the field"
+             className="mt-3 inline-flex rounded-xl bg-leaf-50 p-1 ring-1 ring-leaf-100">
+          {[['point', 'Pick a point'], ['draw', 'Draw field boundary']].map(([m, label]) => (
+            <button key={m} type="button" role="radio" aria-checked={mode === m}
+                    onClick={() => { if (m === 'point') boundaryEdit.clear(); setMode(m) }}
+                    className={'rounded-lg px-3 py-2 text-xs font-medium transition '
+                      + (mode === m ? 'bg-card text-leaf-800 shadow-sm' : 'text-muted hover:text-leaf-800')}>
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
       {valid && (
         <div className="mt-3 overflow-hidden rounded-xl ring-1 ring-leaf-100">
           <MapContainer center={[nLat, nLng]} zoom={15} scrollWheelZoom={false}
-                        className="h-[18rem] w-full">
+                        className={drawing ? 'h-[22rem] w-full sm:h-[26rem]' : 'h-[18rem] w-full'}>
             {/* Satellite first, because a farmer recognises their plot by its
                 shape and its neighbours, not by a road name. Street is the
                 fallback for orienting by a road, canal or village -- the same
@@ -250,33 +271,46 @@ export default function LocationPicker({ lat, lng, district, districts, area, on
                 />
               </LayersControl.BaseLayer>
             </LayersControl>
-            <ClickToPlace onPick={(a, b) => pick(a, b)} />
+            {!drawing && <ClickToPlace onPick={(a, b) => pick(a, b)} />}
             <Recentre lat={nLat} lng={nLng} trigger={moves} />
             {/* The circle is the area the pipeline actually reduces over, drawn
                 from the same radiusOf the map and app/field.py use. Showing it
                 here means the farmer sizes the area field against what it does
                 rather than against a number with no consequence on screen. */}
-            <Circle
-              center={[nLat, nLng]} radius={radiusOf(area)}
+            {drawing && <BoundaryDraw value={boundaryEdit.boundary} onChange={boundaryEdit.set} />}
+            {!drawing && <Circle
+              center={[nLat, nLng]} radius={radiusOf(area)} pmIgnore
               pathOptions={{ color: '#d9a441', weight: 2, fillColor: '#d9a441', fillOpacity: 0.12 }}
-            />
-            <Marker
-              position={[nLat, nLng]} draggable
+            />}
+            {!drawing && <Marker
+              position={[nLat, nLng]} draggable pmIgnore
               eventHandlers={{
                 dragend: (e) => {
                   const p = e.target.getLatLng()
                   pick(round5(p.lat), round5(p.lng))
                 },
               }}
-            />
+            />}
           </MapContainer>
         </div>
       )}
 
-      <p className="mt-2 text-xs text-muted">
-        Drag the pin to your field. The yellow circle is the area we read from the
-        satellite — it grows with the area you enter below.
-      </p>
+      {drawing ? (
+        <>
+          <BoundaryStatus boundary={boundaryEdit.boundary} canUndo={boundaryEdit.canUndo}
+                          onUndo={boundaryEdit.undo} onClear={boundaryEdit.clear} />
+          <p className="mt-2 text-xs text-muted">
+            Trace your field's edges on the satellite image. Only crop pixels inside the
+            outline are read — roads, paths, buildings, trees and water are left out
+            automatically.
+          </p>
+        </>
+      ) : (
+        <p className="mt-2 text-xs text-muted">
+          Drag the pin to your field. The yellow circle is the area we read from the
+          satellite — it grows with the area you enter below.
+        </p>
+      )}
 
       {!inPunjab(nLat, nLng) && valid && (
         <p className="mt-2 rounded-xl bg-wheat-300/25 px-4 py-2.5 text-xs leading-relaxed

@@ -148,7 +148,7 @@ def sentinel2_series(lat, lng, area_hectares, start, end, max_cloud=MAX_SCENE_CL
     return _by_date(rows)
 
 
-def sentinel1_series(lat, lng, area_hectares, start, end, orbit="DESCENDING"):
+def sentinel1_series(lat, lng, area_hectares, start, end, orbit="DESCENDING", geom=None):
     """[{date, vv, vh, source}], by date. Backscatter in dB.
 
     WHY RADAR IS NOT OPTIONAL. Over a Punjab field in July-August, Sentinel-2
@@ -163,7 +163,9 @@ def sentinel1_series(lat, lng, area_hectares, start, end, orbit="DESCENDING"):
     imitates.
     """
     init()
-    geom = field_geometry(lat, lng, area_hectares)
+    # `geom` lets a drawn boundary replace the circle. Radar is not masked by
+    # land cover: it feeds the harvest detector, not the yield model.
+    geom = geom if geom is not None else field_geometry(lat, lng, area_hectares)
 
     col = (ee.ImageCollection("COPERNICUS/S1_GRD")
            .filterBounds(geom)
@@ -212,7 +214,17 @@ def field_series(lat, lng, area_hectares, start, end, radar=True):
             f"is no imagery at all, which is a data gap rather than a failure."
         )
 
-    keys = ("ndvi", "evi", "ndwi", "savi", "nbr", "vv", "vh", "cloud_pct", "valid_px")
+    return merge_series(s2, s1)
+
+
+def merge_series(s2, s1, extra_keys=()):
+    """Merge per-date sensor rows on date; every row carries every key.
+
+    Split out of field_series so the masked polygon path (app.fieldmask)
+    merges radar the same way. `extra_keys` carries the masking columns.
+    """
+    keys = ("ndvi", "evi", "ndwi", "savi", "nbr", "vv", "vh", "cloud_pct", "valid_px",
+            *extra_keys)
     merged: dict[str, dict] = {}
     for row in s2 + s1:
         slot = merged.setdefault(row["date"], {"date": row["date"], "sources": []})

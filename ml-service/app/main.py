@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -32,7 +33,12 @@ _bundle = None
 async def lifespan(app: FastAPI):
     """Load the pickle once at startup, not per request -- unpickling a
     200-tree forest on every call would dominate the response time."""
-    global _bundle
+    global _bundle, MODEL_PATH
+    # ML_MODEL names a bundle in app/ to serve instead of model.pkl, e.g.
+    # ML_MODEL=model_temporal_landsat.pkl. Unset it to switch back; no file is
+    # ever renamed or overwritten to change which model is live.
+    if os.environ.get("ML_MODEL"):
+        MODEL_PATH = MODEL_PATH.parent / Path(os.environ["ML_MODEL"]).name
     if not MODEL_PATH.exists():
         # model.pkl is deliberately NOT committed: it is 30s of CPU away from
         # data/training_data_real.csv, which IS committed. Point at the real
@@ -107,7 +113,7 @@ def owned_farm(farm_id: str, user_id: str):
     """Fetch a farm, or refuse. Returns the farm row."""
     farm = (
         db().table("farms")
-        .select("id, owner_id, farmer_name, district, crop_type, season, gps_lat, gps_lng, planting_date, water_source, salinity_flag, last_crop, area_hectares, harvest_confirmed, actual_harvest_date")
+        .select("id, owner_id, farmer_name, district, crop_type, season, gps_lat, gps_lng, planting_date, water_source, salinity_flag, last_crop, area_hectares, harvest_confirmed, actual_harvest_date, polygon_geojson, area_ha, boundary_source")
         .eq("id", farm_id)
         .execute()
     )
@@ -118,6 +124,34 @@ def owned_farm(farm_id: str, user_id: str):
         # would not help anyway -- the caller already holds the UUID.
         raise HTTPException(403, "this farm belongs to another account")
     return farm.data[0]
+
+
+def farm_boundary(farm_row: dict) -> dict | None:
+    """The farm's drawn boundary as validated GeoJSON, or None for a point farm.
+
+    RE-VALIDATED HERE, every time, though the database already checked it on
+    write: a row can predate a constraint, a service-role script can write
+    anything, and this geometry is about to drive an Earth Engine request
+    whose cost scales with its area. Ownership is owned_farm's job and has
+    already happened by the time farm_row exists.
+    """
+    from app import boundary
+
+    g = farm_row.get("polygon_geojson")
+    if not g:
+        return None
+    try:
+        return boundary.to_geojson(boundary.validate(g)["ring"])
+    except boundary.BoundaryInvalid as e:
+        raise HTTPException(422, f"The stored field boundary cannot be used: {e} "
+                                 "Redraw the boundary on the farm.")
+
+
+def farm_marker(farm_row: dict) -> str:
+    """feature_geometry value that this farm's stored rows must carry."""
+    from app.fieldmask import POINT_MARKER, POLYGON_MARKER
+
+    return POLYGON_MARKER if farm_row.get("polygon_geojson") else POINT_MARKER
 
 
 class Features(BaseModel):
@@ -152,25 +186,49 @@ class Prediction(BaseModel):
     # Sentinel-2 values behind the number instead of asking you to trust it.
     features: dict | None = None
     feature_date: str | None = None
+    # Which geometry and masking produced `features` ("point" or
+    # "polygon:mask-v1"), how much of a drawn field passed the crop mask, and
+    # the area a per-field total is computed on. See app/fieldmask.py.
+    feature_geometry: str | None = None
+    valid_pixel_fraction: float | None = None
+    area: dict | None = None
 
 
-def model_extras(farm_row: dict) -> dict:
-    """Soil and season weather for the wider model, or {} for the base one.
+def model_extras(farm_row: dict, s2_rows: list | None = None) -> dict:
+    """Soil, season weather and Landsat features for wider models, or {}.
 
     Skipped entirely when the loaded bundle asks for nothing beyond indices
     and crop, so the base model costs no extra work and, more to the point, no
-    Open-Meteo round trip per prediction.
+    Open-Meteo round trip per prediction. Each block is fetched only when the
+    bundle names one of its columns.
+
+    `s2_rows` is the farm's in-window, post-sowing Sentinel-2 series that
+    predict_for_farm already selected; the merged-series features reuse it
+    rather than re-querying.
 
     Never raises. A missing value is left out and build_vector refuses on it
     there, with a message naming the feature -- which is a far better failure
     than a soil lookup taking down a prediction the base model could have
     served from indices alone.
     """
-    wanted = set(_bundle["feature_names"])
-    if not wanted - set(INDEX_FEATURES) - {f"crop_{c}" for c in CROPS}:
+    from app import landsat_features as lf
+
+    wanted = set(_bundle["feature_names"]) - set(INDEX_FEATURES) - {f"crop_{c}" for c in CROPS}
+    if not wanted:
         return {}
 
+    tcols = set((_bundle.get("temporal") or {}).get("columns") or [])
     out = {}
+    if wanted & set(lf.ALL):
+        try:
+            out.update(landsat_extras(farm_row, s2_rows or []))
+        except Exception as e:
+            print(f"[predict] landsat features unavailable for farm {farm_row.get('id')}: {e}")
+    if wanted & tcols:
+        out.update(temporal_extras(farm_row, s2_rows or [], tcols))
+    if not wanted - set(lf.ALL) - tcols:
+        return out
+
     try:
         out.update(land_profile_for(farm_row)["soil"])
     except Exception as e:
@@ -193,6 +251,52 @@ def model_extras(farm_row: dict) -> dict:
         print(f"[predict] season weather unavailable for farm {farm_row.get('id')}: {e}")
 
     return out
+
+
+def landsat_extras(farm_row: dict, s2_rows: list) -> dict:
+    """Every landsat_features.ALL column for this farm's current crop cycle.
+
+    The same window_features() the trainer runs on district rows, over the
+    same calendar window /predict uses, and -- the inference-only rule --
+    nothing dated before the farm's sowing date, so a Landsat scene of the
+    previous crop can no more reach the model than a Sentinel-2 one can.
+    """
+    from app import landsat_features as lf
+
+    crop = farm_row["crop_type"]
+    start, end = season_window(crop, current_season(crop))
+    ls_rows = (db().table("landsat_observations")
+               .select("date, ndvi, ndwi, ndmi, evi, lst_c, valid_px")
+               .eq("farm_id", farm_row["id"]).eq("feature_geometry", farm_marker(farm_row))
+               .gte("date", start).lte("date", end)
+               .execute().data or [])
+    cfg = _bundle.get("landsat") or {}
+    feats = lf.window_features(ls_rows, s2_rows, start, end,
+                               sown=farm_row.get("planting_date"),
+                               ls_min_px=cfg.get("farm_min_px", 0))
+    return lf.with_anomaly(feats, farm_row["district"], crop, _bundle.get("lst_baseline"))
+
+
+def temporal_extras(farm_row: dict, s2_rows: list, cols: set) -> dict:
+    """The in-season shape columns, from this farm's own Sentinel-2 series.
+
+    app.temporal.temporal_features is the function the training rows were
+    built with, run over the same calendar window. `s2_rows` is what
+    predict_for_farm already selected: in-window, every index present, and
+    nothing before sowing. A column the series cannot fill (no observation in
+    a segment yet, early in the season) comes back None, and build_vector
+    gives it the training median the bundle carries.
+    """
+    from app.temporal import temporal_features
+
+    crop = farm_row["crop_type"]
+    start, end = season_window(crop, current_season(crop))
+    obs = sorted(({"date": date.fromisoformat(str(r["date"])[:10]),
+                   "cloud_pct": None, "valid_px": r.get("valid_px") or 0,
+                   **{k: r.get(k) for k in INDEX_FEATURES}} for r in s2_rows),
+                 key=lambda o: o["date"])
+    feats = temporal_features(obs, date.fromisoformat(start), date.fromisoformat(end))
+    return {k: v for k, v in feats.items() if k in cols}
 
 
 def current_season(crop: str, today: date | None = None) -> str:
@@ -232,6 +336,13 @@ def build_vector(f: Features, extra: dict | None = None) -> list[float]:
             row.append(getattr(f, name))
         elif name in extra and extra[name] is not None:
             row.append(float(extra[name]))
+        elif name in extra and name in (_bundle.get("impute") or {}):
+            # Present but None: the source was read and observed nothing (no
+            # clear Landsat scene this cycle). Only features the bundle
+            # declares imputable get the TRAINING median -- the same fill the
+            # forest was trained with. An ABSENT key still refuses below: that
+            # is a lookup failure, not an observation.
+            row.append(float(_bundle["impute"][name]))
         else:
             # Refuse rather than substitute. A zero for ph or rain_mm is not a
             # neutral value -- it is a specific, impossible soil, and the
@@ -297,6 +408,53 @@ def predict(f: Features, extra: dict | None = None) -> Prediction:
 # differ, and copying would hand one farm another's readings while labelling
 # them as its own. A confident wrong number is worse than no number, so the
 # 404 below is now the only answer when a farm has no imagery of its own.
+
+
+def apply_mask_quality(result: Prediction, row: dict, farm_row: dict) -> None:
+    """Masking caveats, lowered confidence, and the area a total is based on.
+
+    A weak mask (little of the field passed, or few pixels on the date)
+    widens the interval by LOW_CONFIDENCE_WIDEN and marks the result
+    preliminary rather than presenting it with full confidence.
+
+    Per-field totals use EFFECTIVE area -- the pixels that were actually
+    measured -- never the drawn area, which includes the road and the shed
+    the mask removed. A point farm falls back to its declared area, and to no
+    total at all when none was given.
+    """
+    from app import fieldmask
+
+    result.feature_geometry = row.get("feature_geometry") or "point"
+    polygon = result.feature_geometry != "point"
+    drawn = farm_row.get("area_ha")
+    drawn = float(drawn) if drawn is not None else None
+
+    if polygon:
+        result.valid_pixel_fraction = row.get("valid_pixel_fraction")
+        notes, low = fieldmask.caveats(
+            {"valid_pixel_fraction": row.get("valid_pixel_fraction"),
+             "valid_px": row.get("valid_px")}, drawn_area_ha=drawn)
+        result.caveats.extend(notes)
+        if low:
+            lo, hi = result.confidence_interval
+            half = (hi - lo) / 2 * fieldmask.LOW_CONFIDENCE_WIDEN
+            result.confidence_interval = [round(max(0.0, result.predicted_yield - half), 2),
+                                          round(result.predicted_yield + half, 2)]
+            result.model_status = "preliminary"
+        used = row.get("effective_area_ha")
+        basis = "effective"
+    else:
+        used = farm_row.get("area_hectares")
+        basis = "declared" if used is not None else None
+
+    used = float(used) if used is not None else None
+    result.area = {
+        "drawn_ha": drawn,
+        "effective_ha": row.get("effective_area_ha") if polygon else None,
+        "basis": basis,
+        "basis_ha": used,
+        "total_yield_t": round(result.predicted_yield * used, 2) if used else None,
+    }
 
 
 def district_yield_rows(district: str, crop_type: str):
@@ -460,11 +618,18 @@ def predict_for_farm(farm_id: str, user_id: str = Depends(current_user_id)):
     # soil after harvest are the same picture, and neither is the crop.
     season = current_season(farm_row["crop_type"])
     win_start, win_end = season_window(farm_row["crop_type"], season)
+    # A drawn boundary is re-validated before anything is read for it, and
+    # only rows produced by THIS farm's current geometry and masking version
+    # are eligible: point rows and polygon rows describe different pixels.
+    farm_boundary(farm_row)
+    marker = farm_marker(farm_row)
 
     q = (
         db().table("satellite_features")
-        .select("ndvi, evi, ndwi, savi, nbr, date")
+        .select("ndvi, evi, ndwi, savi, nbr, date, valid_px, valid_pixel_fraction, "
+                "effective_area_ha, feature_geometry")
         .eq("farm_id", farm_id)
+        .eq("feature_geometry", marker)
         .gte("date", win_start)
         .lte("date", win_end)
     )
@@ -528,10 +693,19 @@ def predict_for_farm(farm_id: str, user_id: str = Depends(current_user_id)):
             db().table("satellite_features")
             .select("date")
             .eq("farm_id", farm_id)
+            .eq("feature_geometry", marker)
             .order("date", desc=True)
             .limit(1)
             .execute()
         )
+        if not any_row.data and marker != "point":
+            raise HTTPException(
+                404,
+                f"No imagery has been fetched for this farm's drawn boundary yet. "
+                f"Fetch it with: GET /farms/{farm_id}/timeseries?refresh=true -- "
+                f"imagery read over the old point circle is not reused for the "
+                f"boundary, because it describes different pixels.",
+            )
         if any_row.data:
             raise HTTPException(
                 404,
@@ -553,6 +727,15 @@ def predict_for_farm(farm_id: str, user_id: str = Depends(current_user_id)):
         )
     if any(row[k] is None for k in INDEX_FEATURES):
         raise HTTPException(422, f"incomplete indices for {row['date']}: {row}")
+    if marker != "point" and not (row.get("valid_px") or 0):
+        # Defensive: extraction drops a date with no valid pixel, so this row
+        # should not exist. A number from zero pixels is not a measurement.
+        raise HTTPException(
+            422,
+            f"No crop pixels inside this field's boundary were usable on "
+            f"{row['date']}. No yield is reported. Check the boundary is drawn "
+            f"on the field, then refresh imagery.",
+        )
 
     # Did anything actually grow here this season? The forest cannot tell: it
     # reads the crop label far more strongly than the indices, so a built-up
@@ -573,9 +756,10 @@ def predict_for_farm(farm_id: str, user_id: str = Depends(current_user_id)):
             f"rather than from this imagery.",
         )
 
+    extra = model_extras(farm_row, s2_rows=usable)
     result = predict(
         Features(crop_type=farm_row["crop_type"], **{k: row[k] for k in INDEX_FEATURES}),
-        extra=model_extras(farm_row),
+        extra=extra,
     )
     result.features = {k: row[k] for k in INDEX_FEATURES}
     result.feature_date = row["date"]
@@ -584,6 +768,13 @@ def predict_for_farm(farm_id: str, user_id: str = Depends(current_user_id)):
     result.model_status, result.caveats = assess(
         farm_row["district"], farm_row["crop_type"], yield_rows
     )
+    if extra.get("ls_n_obs") == 0:
+        result.caveats.append(
+            "No clear Landsat observation of this crop cycle is stored, so the "
+            "Landsat inputs were filled with training averages. Fetch with "
+            f"GET /farms/{farm_id}/landsat?refresh=true."
+        )
+    apply_mask_quality(result, row, farm_row)
     add_context(result, yield_rows)
 
     pd_raw = farm_row.get("planting_date")
@@ -788,16 +979,23 @@ def _field_window(farm_row, start=None, end=None):
     return sown, start or a, end or b
 
 
-def _stored_series(farm_id):
-    """Everything already in satellite_features for this farm, oldest first."""
-    res = (
+def _stored_series(farm_id, marker=None):
+    """What satellite_features holds for this farm, oldest first.
+
+    `marker` restricts it to rows from one geometry ("point" or
+    "polygon:<version>"): a farm that switched from pin to boundary must not
+    have its curve stitched from two different sets of pixels.
+    """
+    q = (
         db().table("satellite_features")
-        .select("date, ndvi, evi, ndwi, savi, nbr, vv, vh, cloud_pct, valid_px, source")
+        .select("date, ndvi, evi, ndwi, savi, nbr, vv, vh, cloud_pct, valid_px, source, "
+                "feature_geometry, valid_pixel_fraction, effective_area_ha, "
+                "px_ndvi_median, px_ndvi_tmean, px_outlier_frac")
         .eq("farm_id", farm_id)
-        .order("date")
-        .execute()
     )
-    return res.data or []
+    if marker:
+        q = q.eq("feature_geometry", marker)
+    return q.order("date").execute().data or []
 
 
 @app.get("/farms/{farm_id}/timeseries")
@@ -810,16 +1008,20 @@ def farm_timeseries(farm_id: str, start: str = None, end: str = None,
     going to GEE is opt-in rather than the default -- exactly the mistake the
     district pipeline avoids by fetching in a script.
 
-    Rows are ordered by date and every row carries every key, with null where
-    that sensor did not observe that date.
+    A farm with a drawn boundary is read over that polygon, crop pixels only
+    (app.fieldmask); a farm without one over the point circle, exactly as
+    before. Rows are ordered by date and every row carries every key, with
+    null where that sensor did not observe that date.
     """
     farm_row = owned_farm(farm_id, user_id)
+    geojson = farm_boundary(farm_row)
+    marker = farm_marker(farm_row)
+    mask_meta = None
 
     if refresh:
-        from app.field import field_series
+        from app.field import InvalidSowingDate, field_series
+        from app.fieldmask import NothingValid, masked_polygon_series
         from app.gee import NoImagery
-
-        from app.field import InvalidSowingDate
 
         try:
             sown, a, b = _field_window(farm_row, start, end)
@@ -827,8 +1029,13 @@ def farm_timeseries(farm_id: str, start: str = None, end: str = None,
             # The farmer's input, not an outage: 422, and say which date.
             raise HTTPException(422, str(e))
         try:
-            rows = field_series(farm_row["gps_lat"], farm_row["gps_lng"],
-                                farm_row.get("area_hectares"), a, b)
+            if geojson:
+                rows, mask_meta = masked_polygon_series(geojson, a, b)
+            else:
+                rows = field_series(farm_row["gps_lat"], farm_row["gps_lng"],
+                                    farm_row.get("area_hectares"), a, b)
+        except NothingValid as e:
+            raise HTTPException(422, str(e))
         except NoImagery as e:
             raise HTTPException(404, str(e))
         except Exception as e:                       # noqa: BLE001
@@ -836,32 +1043,191 @@ def farm_timeseries(farm_id: str, start: str = None, end: str = None,
             # what is already stored.
             print(f"[timeseries] refresh failed for {farm_id[:8]}: {e}")
             raise HTTPException(503, f"Earth Engine unavailable: {e}")
-        _store_series(farm_id, rows)
+        _store_series(farm_id, rows, marker)
 
-    series = _stored_series(farm_id)
+        # A served model that reads Landsat needs this farm's Landsat rows too,
+        # and "Fetch satellite imagery" is the one button a farmer presses.
+        # Best effort: a Landsat failure leaves the Sentinel-2 refresh intact,
+        # and /predict then fills the Landsat columns from training medians
+        # with its "no Landsat scene" caveat.
+        from app import landsat_features as lf
+        if set(_bundle["feature_names"]) & set(lf.ALL):
+            try:
+                _refresh_landsat(farm_row, geojson, marker, a, b)
+            except Exception as e:                   # noqa: BLE001
+                print(f"[timeseries] landsat refresh failed for {farm_id[:8]}: {e}")
+
+    series = _stored_series(farm_id, marker)
     return {
         "farm_id": farm_id,
         "crop_type": farm_row["crop_type"],
         "area_hectares": farm_row.get("area_hectares"),
         # Say so rather than letting a 1 ha default pass as a measurement.
-        "area_assumed": farm_row.get("area_hectares") is None,
+        "area_assumed": farm_row.get("area_hectares") is None and not geojson,
+        "feature_geometry": marker,
+        "mask": mask_meta,
         "count": len(series),
         "series": series,
     }
 
 
-def _store_series(farm_id, rows):
-    """Upsert a field series into satellite_features on (farm_id, date)."""
+def _store_series(farm_id, rows, marker="point"):
+    """Upsert a field series into satellite_features on (farm_id, date).
+
+    Rows from any OTHER geometry are deleted first. The table is a cache of
+    imagery reads, and leaving last month's point-circle rows beside this
+    polygon's would let a later reader pool two sets of pixels.
+    """
     if not rows:
         return
+    from app.fieldmask import MASKING_VERSION, PX_FEATURES
+
+    polygon = marker != "point"
     cols = ("ndvi", "evi", "ndwi", "savi", "nbr", "vv", "vh", "cloud_pct", "valid_px")
     payload = [
         {"farm_id": farm_id, "date": r["date"],
          **{k: r.get(k) for k in cols},
-         "source": "+".join(sorted(set(r.get("sources") or []))) or None}
+         "source": "+".join(sorted(set(r.get("sources") or []))) or None,
+         "feature_geometry": marker,
+         "masking_version": MASKING_VERSION if polygon else None,
+         "valid_pixel_fraction": r.get("valid_pixel_fraction") if polygon else None,
+         "effective_area_ha": r.get("effective_area_ha") if polygon else None,
+         **{k: (r.get(k) if polygon else None) for k in PX_FEATURES}}
         for r in rows
     ]
+    (db().table("satellite_features").delete().eq("farm_id", farm_id)
+     .neq("feature_geometry", marker).execute())
     db().table("satellite_features").upsert(payload, on_conflict="farm_id,date").execute()
+
+
+_LANDSAT_COLS = ("ndvi", "ndwi", "ndmi", "evi", "lst_k", "lst_c",
+                 "cloud_pct", "valid_px", "spacecraft")
+
+
+def _refresh_landsat(farm_row, geojson, marker, a, b):
+    """Fetch this field's Landsat series for [a, b] and store it. Raises on
+    Earth Engine failure; callers decide whether that is fatal."""
+    from app.fieldmask import MASKING_VERSION, masked_landsat_series
+    from app.landsat import landsat_series
+
+    farm_id = farm_row["id"]
+    rows = (masked_landsat_series(geojson, a, b)[0] if geojson else
+            landsat_series(farm_row["gps_lat"], farm_row["gps_lng"],
+                           farm_row.get("area_hectares"), a, b))
+    if not rows:
+        return
+    polygon = marker != "point"
+    (db().table("landsat_observations").delete().eq("farm_id", farm_id)
+     .neq("feature_geometry", marker).execute())
+    db().table("landsat_observations").upsert(
+        [{"farm_id": farm_id, "date": r["date"],
+          **{k: r.get(k) for k in _LANDSAT_COLS},
+          "feature_geometry": marker,
+          "masking_version": MASKING_VERSION if polygon else None,
+          "valid_pixel_fraction": r.get("valid_pixel_fraction") if polygon else None,
+          "effective_area_ha": r.get("effective_area_ha") if polygon else None}
+         for r in rows],
+        on_conflict="farm_id,date").execute()
+
+
+@app.get("/farms/{farm_id}/landsat")
+def farm_landsat(farm_id: str, refresh: bool = False,
+                 user_id: str = Depends(current_user_id)):
+    """Landsat 8/9 series for this field, plus the S2 NDVI series gap-filled
+    from it with a per-point source flag.
+
+    Separate from /timeseries on purpose: the Sentinel-2 route is unchanged,
+    and a Landsat outage cannot take it down. Same window logic
+    (_field_window), same opt-in refresh, same ownership gate. Stored in its
+    own table, landsat_observations, never in satellite_features. A drawn
+    boundary is read through the same crop mask, with a 30 m edge shrink.
+    """
+    from app.landsat_features import merge_ndvi
+
+    farm_row = owned_farm(farm_id, user_id)
+    geojson = farm_boundary(farm_row)
+    marker = farm_marker(farm_row)
+    if refresh:
+        from app.field import InvalidSowingDate
+        from app.fieldmask import NothingValid
+
+        try:
+            _, a, b = _field_window(farm_row)
+        except InvalidSowingDate as e:
+            raise HTTPException(422, str(e))
+        try:
+            _refresh_landsat(farm_row, geojson, marker, a, b)
+        except NothingValid as e:
+            raise HTTPException(422, str(e))
+        except Exception as e:                       # noqa: BLE001
+            print(f"[landsat] refresh failed for {farm_id[:8]}: {e}")
+            raise HTTPException(503, f"Earth Engine unavailable: {e}")
+
+    ls = (db().table("landsat_observations")
+          .select("date, " + ", ".join(_LANDSAT_COLS))
+          .eq("farm_id", farm_id).eq("feature_geometry", marker)
+          .order("date").execute().data or [])
+    return {
+        "farm_id": farm_id,
+        "crop_type": farm_row["crop_type"],
+        "feature_geometry": marker,
+        "count": len(ls),
+        "series": ls,
+        "merged_ndvi": merge_ndvi(_stored_series(farm_id, marker), ls),
+    }
+
+
+@app.get("/farms/{farm_id}/mask-preview")
+def farm_mask_preview(farm_id: str, refresh: bool = False,
+                      user_id: str = Depends(current_user_id)):
+    """Kept vs excluded pixels inside the drawn boundary, as a PNG overlay.
+
+    CACHED in field_mask_previews under a key of (boundary, masking version,
+    season window). Reopening the page reads that row and costs no Earth
+    Engine at all; editing the boundary changes the key, so a stale preview
+    is never served. Same ownership gate and retry/deadline as every other
+    imagery route. Never calls /predict.
+    """
+    import base64
+    import hashlib
+    import json
+
+    from app.field import InvalidSowingDate
+    from app.fieldmask import MASKING_VERSION, mask_preview
+
+    farm_row = owned_farm(farm_id, user_id)
+    geojson = farm_boundary(farm_row)
+    if not geojson:
+        raise HTTPException(404, "This farm has no drawn boundary, so there is no "
+                                 "crop mask to preview. Draw the field first.")
+    try:
+        _, a, b = _field_window(farm_row)
+    except InvalidSowingDate as e:
+        raise HTTPException(422, str(e))
+    key = hashlib.sha256(json.dumps([geojson, MASKING_VERSION, a, b],
+                                    sort_keys=True).encode()).hexdigest()
+
+    cached = (db().table("field_mask_previews").select("*")
+              .eq("farm_id", farm_id).execute().data or [])
+    if cached and cached[0]["cache_key"] == key and not refresh:
+        c = cached[0]
+        return {"cached": True, "png": "data:image/png;base64," + c["png_base64"],
+                "bounds": c["bounds"], **c["meta"]}
+
+    try:
+        png, bounds, meta = mask_preview(geojson, a, b)
+    except Exception as e:                           # noqa: BLE001
+        print(f"[mask-preview] failed for {farm_id[:8]}: {e}")
+        raise HTTPException(503, f"Earth Engine unavailable: {e}")
+    b64 = base64.b64encode(png).decode()
+    meta = {**meta, "window": [a, b], "drawn_area_ha": farm_row.get("area_ha")}
+    db().table("field_mask_previews").upsert({
+        "farm_id": farm_id, "cache_key": key, "png_base64": b64, "bounds": bounds,
+        "valid_pixel_fraction": meta["valid_pixel_fraction"],
+        "effective_area_ha": meta["effective_area_ha"], "meta": meta,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }, on_conflict="farm_id").execute()
+    return {"cached": False, "png": "data:image/png;base64," + b64, "bounds": bounds, **meta}
 
 
 @app.get("/farms/{farm_id}/harvest")
@@ -881,7 +1247,7 @@ def farm_harvest(farm_id: str, refresh: bool = False,
 
     sown, _, _ = _field_window(farm_row)
     result = detect(
-        _stored_series(farm_id),
+        _stored_series(farm_id, farm_marker(farm_row)),
         farm_row["crop_type"],
         sown,
         confirmed_date=(farm_row.get("actual_harvest_date")
@@ -945,7 +1311,8 @@ def farm_lifecycle(farm_id: str, refresh: bool = False,
         farm_timeseries(farm_id, refresh=True, user_id=user_id)
 
     sown, _, _ = _field_window(farm_row)
-    state = field_state(_stored_series(farm_id), farm_row["crop_type"], sown)
+    state = field_state(_stored_series(farm_id, farm_marker(farm_row)),
+                        farm_row["crop_type"], sown)
     state["crop_type"] = farm_row["crop_type"]
     state["sowing_date"] = sown.isoformat()
     state["sowing_date_estimated"] = not farm_row.get("planting_date")

@@ -161,6 +161,42 @@ constants per district scores at the *top* of that column, beating satellite
 indices, soil and weather alike — which is the finding: district-aggregated
 optical imagery cannot isolate one crop's yield in a mixed-crop landscape.
 
+### Landsat 8/9 as a second source
+
+```bash
+cd ml-service
+python -m scripts.fetch_landsat_observations   # ~25 min of Earth Engine -> data/landsat_observations_raw.csv
+python -m scripts.train_landsat                # S2 vs S2+Landsat vs Landsat-only, ablations, LOSO
+python -m scripts.train_landsat --save         # also writes app/model_landsat.pkl (never model.pkl)
+python -m tests.test_landsat                   # offline: scaling, QA bits, naming, parity
+```
+
+Results land in `experimental/landsat/results.json`. Per-farm Landsat is
+fetched with `GET /farms/{id}/landsat?refresh=true` into `landsat_observations`
+(migration `20261204120000_landsat_observations.sql`, applied by hand).
+
+### Serving the Sentinel-2 + temporal + Landsat model
+
+The best model of the experiment grid (leave-one-season-out mean per-crop R²
+0.289 vs 0.113 for `model.pkl`, MAE 2.53 vs 2.86 t/ha):
+
+```bash
+python -m scripts.train_temporal_landsat --save   # writes app/model_temporal_landsat.pkl
+python -m tests.test_temporal_landsat             # offline: served input == training input
+```
+
+`model.pkl` stays the default. To serve the new model, set `ML_MODEL` in
+`ml-service/.env` and restart uvicorn; unset it to switch back:
+
+```
+ML_MODEL=model_temporal_landsat.pkl
+```
+
+With it served, "Fetch satellite imagery" (`/timeseries?refresh=true`) also
+fetches the farm's Landsat series, and `/predict` computes the temporal
+columns from the farm's own in-season series with `app/temporal.py` — the
+function the training rows were built with.
+
 ### Module self-checks
 
 Each runs offline and asserts its own invariants:

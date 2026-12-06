@@ -103,6 +103,19 @@ def build(farm: dict, pred: dict) -> bytes:
     pdf.kv("Model", f"{pred.get('model_used', '-')}  [{pred.get('model_status', '-')}]")
     if pred.get("feature_date"):
         pdf.kv("Imagery date", pred["feature_date"])
+
+    # Both areas, and the total on the EFFECTIVE one: the drawn outline
+    # includes the road and the shed that the crop mask removed.
+    area = pred.get("area") or {}
+    if area.get("drawn_ha") is not None:
+        pdf.kv("Field area", f"{area['drawn_ha']:.2f} ha drawn, "
+               f"{(area.get('effective_ha') or 0):.2f} ha used (crop pixels only)")
+    elif area.get("basis_ha") is not None:
+        pdf.kv("Field area", f"{area['basis_ha']:.2f} ha (as entered)")
+    if area.get("total_yield_t") is not None:
+        pdf.kv("Estimated production",
+               f"{area['total_yield_t']:.2f} t over {area['basis_ha']:.2f} ha"
+               + ("  (crop pixels only)" if area.get("basis") == "effective" else ""))
     pdf.ln(3)
 
     # --- growth ------------------------------------------------------------

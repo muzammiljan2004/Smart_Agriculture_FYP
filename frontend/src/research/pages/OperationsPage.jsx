@@ -6,7 +6,7 @@ import {
   Confirm, Console, JobChip, MetricSet, ModelPicker, RunReport, Select, StatusBadge,
 } from '../lib/rui'
 import {
-  MODEL_TYPES, STATUS_LABEL, TRAINABLE, UNTRAINABLE_REASON,
+  MODEL_LABEL, MODEL_TYPES, STATUS_LABEL, TRAINABLE, UNTRAINABLE_REASON,
   canPromote, canRun, canTrain,
 } from '../lib/access'
 import {
@@ -376,14 +376,32 @@ function ActionA({ profile, dims, versions, datasets, datasetsQ, onQueued, say }
 
 /* ========================================================== ACTION B ===== */
 
+// Mirrors SPLIT_MODES in ml-service/app/research.py.
+const SPLIT_OPTIONS = [
+  { value: 'season_holdout', label: 'Season holdout (production)' },
+  { value: 'loso', label: 'Leave-one-season-out' },
+  { value: 'random', label: 'Random rows (not recommended)' },
+]
+const SPLIT_HELP = {
+  season_holdout: 'Tests on 2021-22 and 2022-23, trains on every other season: the split the '
+    + 'production model is measured on, so the numbers are directly comparable to it.',
+  loso: 'Fits once per season, each season scored by a model that never saw it. Slower '
+    + '(one fit per season), but shows whether a result holds beyond two seasons.',
+  random: 'Shuffles rows. The test rows’ own season stays in training, so every model '
+    + 'scores higher than it will on a new season. Kept for comparison with old runs.',
+}
+
 function ActionB({ profile, dims, versions, datasets, datasetsQ, onQueued, say }) {
   const [mode, setMode] = useState('new')          // 'new' | 'retrain'
   const [modelType, setModelType] = useState('RandomForest')
   const [parent, setParent] = useState([])
   const [datasetId, setDatasetId] = useState(null)
   const [split, setSplit] = useState('0.8')
+  const [splitMode, setSplitMode] = useState('season_holdout')
   const [trees, setTrees] = useState('500')
   const [depth, setDepth] = useState('25')
+  const [epochs, setEpochs] = useState('300')
+  const [hidden, setHidden] = useState('32')
   const [outputType, setOutputType] = useState('regression')
   const [cropId, setCropId] = useState(null)
   const [districtId, setDistrictId] = useState(null)
@@ -394,6 +412,14 @@ function ActionB({ profile, dims, versions, datasets, datasetsQ, onQueued, say }
   const list = versions.data || []
   const base = list.find((v) => v.id === parent[0]) || null
   const trainable = TRAINABLE.includes(modelType)
+  const isLstm = modelType === 'LSTM'
+
+  // Each tree type has its own sensible depth: a forest grows deep trees, a
+  // boosted ensemble shallow ones (research.py defaults: 25 and 6).
+  useEffect(() => {
+    if (modelType === 'XGBoost') setDepth('6')
+    if (modelType === 'RandomForest') setDepth('25')
+  }, [modelType])
 
   // Picking a retrain base fixes the algorithm: retraining a RandomForest as an
   // LSTM is not a retrain, it is a different model.
@@ -411,7 +437,7 @@ function ActionB({ profile, dims, versions, datasets, datasetsQ, onQueued, say }
       return setErr('Select the model version to retrain from.')
     }
     const ratio = Number(split)
-    if (!(ratio >= 0.1 && ratio <= 0.95)) {
+    if (splitMode === 'random' && !(ratio >= 0.1 && ratio <= 0.95)) {
       return setErr('Train split must be between 0.1 and 0.95.')
     }
     setBusy(true)
@@ -423,10 +449,12 @@ function ActionB({ profile, dims, versions, datasets, datasetsQ, onQueued, say }
         parentId: mode === 'retrain' ? parent[0] : null,
         cropId, districtId, seasonId,
         config: {
-          train_split: ratio,
+          split_mode: splitMode,
+          ...(splitMode === 'random' ? { train_split: ratio } : {}),
           output_type: outputType,
-          n_estimators: Number(trees) || 500,
-          max_depth: Number(depth) || 25,
+          ...(isLstm
+            ? { epochs: Number(epochs) || 300, hidden_size: Number(hidden) || 32 }
+            : { n_estimators: Number(trees) || 500, max_depth: Number(depth) || 25 }),
           ...(mode === 'retrain' ? { retrained_from: base?.version_label ?? parent[0] } : {}),
         },
       })
@@ -483,7 +511,7 @@ function ActionB({ profile, dims, versions, datasets, datasetsQ, onQueued, say }
           <div className="r-filters" style={{ marginTop: mode === 'retrain' ? 12 : 0 }}>
             <Select label="Model type" value={modelType}
                     onChange={(v) => setModelType(v || 'RandomForest')} all={null}
-                    options={MODEL_TYPES.map((m) => ({ value: m, label: m }))} />
+                    options={MODEL_TYPES.map((m) => ({ value: m, label: MODEL_LABEL[m] ?? m }))} />
             <Select label="Dataset version" value={datasetId} onChange={setDatasetId}
                     all={null} style={{ minWidth: 230 }}
                     options={datasets.map((d) => ({
@@ -492,9 +520,17 @@ function ActionB({ profile, dims, versions, datasets, datasetsQ, onQueued, say }
                     }))} />
           </div>
 
-          {/* The brief wants all four types offered. Three of them cannot be
-              trained in this environment, and saying so HERE is better than
-              letting the researcher wait for a job that fails. */}
+          {isLstm && (
+            <p className="prov" style={{ marginTop: 10 }}>
+              The LSTM reads the season as five stages, from the
+              {' '}<code>ndvi_q1_mean … nbr_q5_mean</code> columns. Pick a dataset that carries
+              them, such as the temporal experiment file; a flat file is refused with that reason.
+            </p>
+          )}
+
+          {/* The brief wants all four types offered. CNN cannot be trained in
+              this environment, and saying so HERE is better than letting the
+              researcher wait for a job that fails. */}
           {!trainable && (
             <div className="err" style={{ marginTop: 10 }}>
               <b>{modelType} cannot be trained in this deployment.</b>
@@ -514,22 +550,47 @@ function ActionB({ profile, dims, versions, datasets, datasetsQ, onQueued, say }
           <p className="sub" style={{ fontSize: 10.5, letterSpacing: '.06em', marginBottom: 7 }}>
             CONFIGURATION
           </p>
+          <div className="r-filters" style={{ marginBottom: 4 }}>
+            <Select label="Split" value={splitMode} all={null}
+                    onChange={(v) => setSplitMode(v || 'season_holdout')}
+                    options={SPLIT_OPTIONS} />
+          </div>
+          <p className="prov" style={{ marginTop: 0 }}>{SPLIT_HELP[splitMode]}</p>
           <div className="grid g2" style={{ marginBottom: 0 }}>
-            <div className="field">
-              <label htmlFor="b-split">Train split</label>
-              <input id="b-split" type="number" step="0.05" min="0.1" max="0.95"
-                     value={split} onChange={(e) => setSplit(e.target.value)} />
-            </div>
-            <div className="field">
-              <label htmlFor="b-trees">Estimators</label>
-              <input id="b-trees" type="number" min="10" max="2000" step="10"
-                     value={trees} onChange={(e) => setTrees(e.target.value)} />
-            </div>
-            <div className="field">
-              <label htmlFor="b-depth">Max depth</label>
-              <input id="b-depth" type="number" min="2" max="60"
-                     value={depth} onChange={(e) => setDepth(e.target.value)} />
-            </div>
+            {splitMode === 'random' && (
+              <div className="field">
+                <label htmlFor="b-split">Train split</label>
+                <input id="b-split" type="number" step="0.05" min="0.1" max="0.95"
+                       value={split} onChange={(e) => setSplit(e.target.value)} />
+              </div>
+            )}
+            {isLstm ? (
+              <>
+                <div className="field">
+                  <label htmlFor="b-epochs">Max epochs</label>
+                  <input id="b-epochs" type="number" min="10" max="2000" step="10"
+                         value={epochs} onChange={(e) => setEpochs(e.target.value)} />
+                </div>
+                <div className="field">
+                  <label htmlFor="b-hidden">Hidden units</label>
+                  <input id="b-hidden" type="number" min="4" max="256"
+                         value={hidden} onChange={(e) => setHidden(e.target.value)} />
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="field">
+                  <label htmlFor="b-trees">Estimators</label>
+                  <input id="b-trees" type="number" min="10" max="2000" step="10"
+                         value={trees} onChange={(e) => setTrees(e.target.value)} />
+                </div>
+                <div className="field">
+                  <label htmlFor="b-depth">Max depth</label>
+                  <input id="b-depth" type="number" min="2" max="60"
+                         value={depth} onChange={(e) => setDepth(e.target.value)} />
+                </div>
+              </>
+            )}
           </div>
 
           <div className="r-filters" style={{ marginTop: 4 }}>

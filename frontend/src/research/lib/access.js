@@ -45,19 +45,16 @@ export const MODEL_TYPES = ['RandomForest', 'XGBoost', 'CNN', 'LSTM']
 
 /** Which model types this deployment can actually train.
  *
- * Mirrors TRAINABLE in ml-service/app/research.py. scikit-learn is the only ML
- * library in requirements.txt, so the other three are offered in the picker --
- * the brief asks for all four -- and fail with a reason naming the missing
- * package rather than a traceback. Keeping the list here lets screen 7 say so
- * BEFORE the researcher waits for a job to fail. */
-export const TRAINABLE = ['RandomForest']
+ * Mirrors TRAINABLE in ml-service/app/research.py. CNN is offered in the
+ * picker -- the brief asks for all four -- but is not wired up; listing it
+ * here lets screen 7 say so BEFORE the researcher waits for a job to fail. */
+export const TRAINABLE = ['RandomForest', 'XGBoost', 'LSTM']
+
+export const MODEL_LABEL = { LSTM: 'LSTM (RNN)' }
 
 export const UNTRAINABLE_REASON = {
-  XGBoost: 'the xgboost package is not installed in this environment',
-  CNN: 'no deep-learning backend is installed, and CNN training needs the '
-     + 'per-date sequence format rather than the flat feature matrix',
-  LSTM: 'no deep-learning backend is installed, and LSTM training needs the '
-      + 'per-date sequence format rather than the flat feature matrix',
+  CNN: 'CNN training is not implemented; use LSTM for the in-season sequence, '
+     + 'or RandomForest / XGBoost for the flat features',
 }
 
 export const roleLabel = (p) => (p ? TIERS[p.tier] ?? p.tier : '—')
