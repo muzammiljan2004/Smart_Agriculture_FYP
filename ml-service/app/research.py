@@ -95,15 +95,11 @@ COLUMN_ALIASES = {
 WEATHER_COLUMNS = ("tmax_mean_c", "tmin_mean_c", "tmax_peak_c", "rain_mm")
 SOIL_COLUMNS = ("ph", "clay_pct", "silt_pct", "sand_pct", "bulk_dens", "water_33k")
 
-# WHICH MODEL TYPES CAN ACTUALLY BE TRAINED HERE.
-#
-# CNN is still offered by the portal but not wired up, so it fails with a
-# reason rather than a traceback.
+# The model types this service trains: exactly what the portal offers
+# (frontend/src/research/lib/access.js; research-selfcheck.mjs checks they
+# match). A run row naming anything else -- the schema CHECK still admits
+# 'CNN' -- fails with a reason rather than a traceback.
 TRAINABLE = {"RandomForest", "XGBoost", "LSTM"}
-MODEL_REQUIREMENTS = {
-    "CNN": "CNN training is not implemented; use LSTM for the in-season "
-           "sequence, or RandomForest / XGBoost for the flat features",
-}
 
 # THE SEQUENCE AN LSTM READS: the season cut into five consecutive stages, the
 # mean of each index per stage. These are the `{index}_q{k}_mean` columns of
@@ -827,7 +823,7 @@ def _run_training(run: dict) -> dict:
 
     if model_type not in TRAINABLE:
         raise DatasetInvalid(
-            f"{model_type} cannot be trained here: {MODEL_REQUIREMENTS[model_type]}."
+            f"{model_type} cannot be trained here; trainable types are {', '.join(sorted(TRAINABLE))}."
         )
 
     ds = (db().table("dataset_versions").select("*")

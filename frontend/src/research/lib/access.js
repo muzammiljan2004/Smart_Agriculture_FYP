@@ -41,21 +41,15 @@ export const STATUS_LONG = {
   candidate: 'Candidate (experimental)',
 }
 
-export const MODEL_TYPES = ['RandomForest', 'XGBoost', 'CNN', 'LSTM']
-
-/** Which model types this deployment can actually train.
+/** The model types the portal offers, every one trainable.
  *
- * Mirrors TRAINABLE in ml-service/app/research.py. CNN is offered in the
- * picker -- the brief asks for all four -- but is not wired up; listing it
- * here lets screen 7 say so BEFORE the researcher waits for a job to fail. */
-export const TRAINABLE = ['RandomForest', 'XGBoost', 'LSTM']
+ * Mirrors TRAINABLE in ml-service/app/research.py (research-selfcheck.mjs
+ * fails if they drift). The schema's model_type CHECK still admits 'CNN', so
+ * no migration was needed when it was dropped from the portal. */
+export const MODEL_TYPES = ['RandomForest', 'XGBoost', 'LSTM']
+export const TRAINABLE = MODEL_TYPES
 
 export const MODEL_LABEL = { LSTM: 'LSTM (RNN)' }
-
-export const UNTRAINABLE_REASON = {
-  CNN: 'CNN training is not implemented; use LSTM for the in-season sequence, '
-     + 'or RandomForest / XGBoost for the flat features',
-}
 
 export const roleLabel = (p) => (p ? TIERS[p.tier] ?? p.tier : '—')
 

@@ -102,7 +102,7 @@ export default function DistrictPage({ dims, crop, season, cropRow, seasonRow, d
                                                lo={m.auto ? f1(lo, dec) : String(m.lo)}
                                                hi={m.auto ? f1(hi, dec) : String(m.hi)}
                                                note="Grey = no value loaded" />}
-                    badge="Approximate district cells"
+                    badge="District boundaries · FAO GAUL"
                   />
                 </Card>
 

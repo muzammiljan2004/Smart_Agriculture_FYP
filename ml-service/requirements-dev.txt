@@ -1,0 +1,9 @@
+# Test-only dependencies. Install on top of requirements.txt:
+#   pip install -r requirements.txt -r requirements-dev.txt
+pytest==8.4.2
+pytest-timeout==2.4.0
+# Direct Postgres access for the db-marked schema/RLS tests (TEST_DATABASE_URL).
+psycopg[binary]>=3.2,<4
+# Load test (tests/load/locustfile.py). Optional: tests/load/load_smoke.py
+# measures the same thing with no extra dependency.
+locust>=2.30,<3

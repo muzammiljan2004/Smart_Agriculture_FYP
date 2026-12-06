@@ -29,7 +29,7 @@ const check = (cond, m) => (cond ? ok(m) : (fails.push(m), console.log('  FAIL '
 
 const access = await import(pathToFileURL(resolve(root, 'src/research/lib/access.js')).href)
 const {
-  SCREENS, MODEL_TYPES, STATUSES, TRAINABLE, UNTRAINABLE_REASON,
+  SCREENS, MODEL_TYPES, STATUSES, TRAINABLE,
   canRun, canTrain, canPromote, canManageAccounts, canEditBenchmarks,
   canOpenOperations, isSuperAdmin, provisionableTiers, visibleScreens, navTree,
 } = access
@@ -232,12 +232,8 @@ const pyTrainable = [...(pyResearch.match(/TRAINABLE = \{([^}]*)\}/)?.[1] ?? '')
 check(pyTrainable.length > 0, `research.py declares TRAINABLE (${pyTrainable.join(', ')})`)
 check(JSON.stringify([...pyTrainable].sort()) === JSON.stringify([...TRAINABLE].sort()),
   `access.js TRAINABLE [${TRAINABLE}] matches research.py [${pyTrainable}]`)
-for (const t of MODEL_TYPES) {
-  if (!TRAINABLE.includes(t)) {
-    check(Boolean(UNTRAINABLE_REASON[t]),
-      `${t} is offered but not trainable, and carries a stated reason`)
-  }
-}
+check(MODEL_TYPES.every((t) => TRAINABLE.includes(t)),
+  'every model type the portal offers can actually be trained')
 
 console.log('\na gated submit control cannot look ready while it is disabled')
 const rui = readFileSync(resolve(root, 'src/research/lib/rui.jsx'), 'utf8')

@@ -15,6 +15,12 @@ Sheikhupura, chosen by sampling rather than by eye -- an earlier hand-picked
 point turned out to be built-up and read NDVI 0.11, which looked exactly like
 a broken index computation.
 """
+
+# QUARANTINED: calls real Earth Engine (network, quota). Opt in with RUN_GEE_TESTS=1.
+import os as _os
+import sys as _sys
+if _os.environ.get("RUN_GEE_TESTS") != "1":
+    _sys.exit("quarantined: set RUN_GEE_TESTS=1 to call real Earth Engine")
 import time
 from datetime import date
 

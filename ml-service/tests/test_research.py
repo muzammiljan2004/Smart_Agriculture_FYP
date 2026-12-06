@@ -409,8 +409,9 @@ with _tf.TemporaryDirectory() as _d:
               f"{_mt} predicts finite values, identical after save/load")
 _js = (Path(__file__).resolve().parents[2] / "frontend" / "src" / "research" / "lib"
        / "access.js").read_text(encoding="utf-8")
-check(all(f"'{t}'" in _js.split("export const TRAINABLE")[1].split("\n")[0] for t in TRAINABLE),
-      "the browser's TRAINABLE list matches the server's")
+_offered = _js.split("export const MODEL_TYPES")[1].split("\n")[0]
+check(sorted(_offered.split("[")[1].split("]")[0].replace("'", "").replace(" ", "").split(","))
+      == sorted(TRAINABLE), "the browser offers exactly the model types the server trains")
 
 print("\nseason splits never test on a season they trained on")
 from app.research import HOLDOUT_SEASONS, SPLIT_MODES, _folds  # noqa: E402

@@ -56,8 +56,13 @@ load_dotenv(ROOT / ".env")
 
 URL = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
 KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or ""
-if not URL or not KEY:
-    sys.exit("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in ml-service/.env")
+
+
+def require_env():
+    """Checked when the database is about to be used, not at import, so
+    scripts.refresh_gov_season and the offline tests can import the rules."""
+    if not URL or not KEY:
+        sys.exit("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in ml-service/.env")
 
 TRAINING = ROOT / "data" / "training_data_real.csv"
 SOIL = ROOT / "data" / "district_soil.csv"
@@ -190,6 +195,53 @@ def harvest_date(crop_win, season_label):
     return sow + timedelta(days=crop_win["duration"])
 
 
+DROUGHT_SIGMA = 1.0
+MIN_HISTORY = 4
+
+
+def build_alerts(ndvi_by_dc, latest_season, districts, crops, seasons,
+                 source="Sentinel-2 seasonal composites"):
+    """gov_risk_alerts rows for `latest_season`. The rule is written out in
+    main() where it is called; `ndvi_by_dc` maps (district, crop) to
+    [(season, ndvi), ...] and every other season counts as history."""
+    alert_rows = []
+    for (dname, cname), series in sorted(ndvi_by_dc.items()):
+        hist = [v for s, v in series if s != latest_season]
+        cur = next((v for s, v in series if s == latest_season), None)
+        if cur is None or len(hist) < MIN_HISTORY:
+            continue
+        mean = statistics.fmean(hist)
+        sd = statistics.pstdev(hist)
+        if sd == 0:
+            continue
+        z = (cur - mean) / sd
+        if z > -DROUGHT_SIGMA:
+            continue
+        # NDWI is canopy water; a dry canopy alongside low greenness points at
+        # irrigation rather than at a failed stand, so the two get different
+        # labels and a reviewer can tell which they are looking at.
+        severity = "high" if z <= -2.0 else "medium" if z <= -1.5 else "low"
+        kind = "drought" if z <= -1.5 else "water_stress"
+        alert_rows.append({
+            "district_id": districts[dname], "crop_id": crops[cname],
+            "season_id": seasons[latest_season],
+            "alert_type": kind, "severity": severity,
+            "message": (
+                f"{cname.title()} NDVI in {dname} is {abs(cur - mean):.3f} below this "
+                f"district's own {len(hist)}-season mean ({z:+.2f} SD). "
+                f"Observed {cur:.3f} against {mean:.3f}."
+            ),
+            "details": {
+                "rule": "seasonal NDVI below district-crop historical mean",
+                "threshold_sd": -DROUGHT_SIGMA, "observed_ndvi": round(cur, 4),
+                "historical_mean": round(mean, 4), "historical_sd": round(sd, 4),
+                "z_score": round(z, 3), "seasons_compared": len(hist),
+                "season": latest_season, "source": source,
+            },
+        })
+    return alert_rows
+
+
 # ------------------------------------------------------------------ main
 
 def main():
@@ -204,6 +256,8 @@ def main():
     args = ap.parse_args()
     if args.offline:
         args.dry_run = True
+    else:
+        require_env()
 
     print("Government portal seed" + (" (DRY RUN)" if args.dry_run else ""))
     print(f"  project {'(offline, no database)' if args.offline else URL}\n")
@@ -245,7 +299,12 @@ def main():
     # ndvi by (crop, season) and by (district, crop), for the alert rule below.
     ndvi_by_dc = defaultdict(list)
     yield_by_dc = defaultdict(list)
-    latest_season = max(seasons, key=lambda s: season_years(s)[0])
+    # The newest season WITH ROWS in the training file, not the newest row in
+    # gov_seasons: seasons with no PBS yields yet (filled in-season by
+    # scripts.refresh_gov_season) must not become the "latest" here, or this
+    # script would find nothing to compare and silently drop every alert.
+    latest_season = max({r["season"] for r in rows if r["season"] in seasons},
+                        key=lambda s: season_years(s)[0])
 
     for r in rows:
         dname, cname, slabel = r["district"], r["crop_type"], r["season"]
@@ -352,43 +411,7 @@ def main():
     # backscatter and anomaly needs a within-season series; neither exists at
     # this grain, so neither is fabricated -- the portal shows those two
     # categories as having no detector wired rather than as having no events.
-    DROUGHT_SIGMA = 1.0
-    MIN_HISTORY = 4
-    alert_rows = []
-    for (dname, cname), series in sorted(ndvi_by_dc.items()):
-        hist = [v for s, v in series if s != latest_season]
-        cur = next((v for s, v in series if s == latest_season), None)
-        if cur is None or len(hist) < MIN_HISTORY:
-            continue
-        mean = statistics.fmean(hist)
-        sd = statistics.pstdev(hist)
-        if sd == 0:
-            continue
-        z = (cur - mean) / sd
-        if z > -DROUGHT_SIGMA:
-            continue
-        # NDWI is canopy water; a dry canopy alongside low greenness points at
-        # irrigation rather than at a failed stand, so the two get different
-        # labels and a reviewer can tell which they are looking at.
-        severity = "high" if z <= -2.0 else "medium" if z <= -1.5 else "low"
-        kind = "drought" if z <= -1.5 else "water_stress"
-        alert_rows.append({
-            "district_id": districts[dname], "crop_id": crops[cname],
-            "season_id": seasons[latest_season],
-            "alert_type": kind, "severity": severity,
-            "message": (
-                f"{cname.title()} NDVI in {dname} is {abs(cur - mean):.3f} below this "
-                f"district's own {len(hist)}-season mean ({z:+.2f} SD). "
-                f"Observed {cur:.3f} against {mean:.3f}."
-            ),
-            "details": {
-                "rule": "seasonal NDVI below district-crop historical mean",
-                "threshold_sd": -DROUGHT_SIGMA, "observed_ndvi": round(cur, 4),
-                "historical_mean": round(mean, 4), "historical_sd": round(sd, 4),
-                "z_score": round(z, 3), "seasons_compared": len(hist),
-                "season": latest_season, "source": "Sentinel-2 seasonal composites",
-            },
-        })
+    alert_rows = build_alerts(ndvi_by_dc, latest_season, districts, crops, seasons)
     print(f"  risk alerts         {len(alert_rows)} (rule: NDVI < district mean "
           f"- {DROUGHT_SIGMA} SD, >= {MIN_HISTORY} prior seasons)")
 

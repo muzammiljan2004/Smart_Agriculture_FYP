@@ -95,8 +95,8 @@ export default function ImportancePage({ say }) {
           <Empty what="No trained version carries a feature-importance vector.">
             It is written at training time from the fitted estimator's own
             <code> feature_importances_</code>, which only tree-based models expose.
-            A completed RandomForest training will populate this screen; a CNN or LSTM
-            would need permutation importance instead, which is a different
+            A completed RandomForest or XGBoost training will populate this screen; an
+            LSTM would need permutation importance instead, which is a different
             measurement and is not computed here.
           </Empty>
         ) : (

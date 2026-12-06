@@ -1,0 +1,12 @@
+{
+  "name": "smart-agriculture",
+  "private": true,
+  "description": "Test entry points for the whole repo. Python commands assume the ml-service virtualenv is active.",
+  "scripts": {
+    "test:offline": "npm --prefix frontend run test:offline && cd ml-service && python -m pytest -m \"not db and not e2e\"",
+    "test:db": "cd ml-service && python -m pytest tests/db -m db -rs",
+    "test:e2e": "npm --prefix frontend run test:e2e",
+    "test:load": "cd ml-service && python -m tests.load.load_smoke",
+    "test:all": "npm run test:offline && npm run test:db && npm run test:e2e"
+  }
+}

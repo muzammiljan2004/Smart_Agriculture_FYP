@@ -3,7 +3,7 @@ import { API, authHeader } from '../lib/api'
 import { MAX_YIELD, fmtDate, title } from '../lib/format'
 import { useCountUp } from '../hooks/useFarmData'
 import { Badge, Button, Card, CardHead, Meter, NotWired, PageHead, Row, Skeleton } from '../components/ui'
-import { Caveats, PredictionGate } from '../components/panels'
+import { Caveats, CropCheck, PredictionGate } from '../components/panels'
 import { YieldHistoryChart } from './DashboardPage'
 
 /** Comparison rows. Each hides itself when its data is absent rather than
@@ -258,6 +258,8 @@ export default function YieldPredictionPage({ farm, data }) {
           </div>
         </Card>
       </div>
+
+      <CropCheck check={data.check} error={data.checkErr} crop={farm.crop_type} />
 
       <Caveats items={pred?.caveats} />
 

@@ -147,13 +147,13 @@ export default function DashboardPage({ dims, crop, season, cropRow, seasonRow, 
                     legend={<MapLegendGradient title={ix.label} stops={ix.ramp}
                                                lo={ix.lo.toFixed(2)} hi={ix.hi.toFixed(2)}
                                                note="Grey = no imagery loaded" />}
-                    badge="Approximate district cells"
+                    badge="District boundaries · FAO GAUL"
                   />
                   <p className="prov" style={{ marginTop: 8 }}>{ix.about}</p>
                   <Provenance>
-                    Cells are nearest-headquarters catchments, not administrative boundaries —
-                    gov_districts.geom is not yet populated. Shading is the seasonal Sentinel-2
-                    median composite for this crop's observation window.
+                    District boundaries are FAO GAUL 2015, the polygons the satellite features
+                    are reduced over. Shading is the seasonal Sentinel-2 median composite for
+                    this crop's observation window.
                   </Provenance>
                 </Card>
 

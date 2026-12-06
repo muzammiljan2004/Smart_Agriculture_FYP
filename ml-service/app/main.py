@@ -890,6 +890,37 @@ def farm_suitability(farm_id: str, user_id: str = Depends(current_user_id)):
     }
 
 
+# One Earth Engine read of a year of imagery per farm per day. In-process, not
+# stored: the verdict is advice derived from imagery, and keeping it would need
+# a table for something that is cheap to recompute.
+# ponytail: per-process dict, never evicted; fine for one server, use a TTL
+# cache if the farm count grows.
+_crop_checks: dict = {}
+
+
+@app.get("/farms/{farm_id}/crop-check")
+def farm_crop_check(farm_id: str, user_id: str = Depends(current_user_id)):
+    """Does a year of this field's imagery fit the declared crop, and is it
+    cropland at all? A warning for the farmer, never a gate on /predict."""
+    from app import cropcheck
+
+    farm_row = owned_farm(farm_id, user_id)
+    geojson = farm_boundary(farm_row)
+    sown = (date.fromisoformat(farm_row["planting_date"])
+            if farm_row.get("planting_date") else None)
+    key = (farm_id, date.today(), farm_row["crop_type"], sown, str(geojson),
+           farm_row.get("gps_lat"), farm_row.get("gps_lng"), farm_row.get("area_hectares"))
+    if key not in _crop_checks:
+        try:
+            _crop_checks[key] = cropcheck.run(
+                farm_row["gps_lat"], farm_row["gps_lng"], farm_row.get("area_hectares"),
+                geojson, farm_row["crop_type"], sown)
+        except Exception as e:                       # noqa: BLE001
+            print(f"[crop-check] failed for {farm_id[:8]}: {e}")
+            raise HTTPException(503, f"Earth Engine unavailable: {e}")
+    return {"farm_id": farm_id, **_crop_checks[key]}
+
+
 @app.get("/farms/{farm_id}/report")
 def farm_report(farm_id: str, user_id: str = Depends(current_user_id)):
     """One-page PDF for this farm. Same ownership gate as the prediction.

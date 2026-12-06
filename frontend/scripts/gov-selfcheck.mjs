@@ -65,7 +65,7 @@ check('every vertex and headquarters sits inside the Punjab bounds', () => {
   }
 })
 
-// The property that makes a click trustworthy: a Voronoi cell must contain its
+// The property that makes a click trustworthy: a district polygon must contain its
 // OWN headquarters and no other district's. If this fails, clicking a district
 // opens a different one's data.
 check("each cell contains its own HQ and no other district's", () => {

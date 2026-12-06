@@ -1,0 +1,108 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+# Nothing in this workflow talks to the live Supabase project. Offline jobs use
+# fakes; the db job only runs when TEST_SUPABASE_* secrets (a dedicated branch)
+# exist, and tests/db/conftest.py refuses to run against the live project ref.
+
+jobs:
+  secrets-check:
+    runs-on: ubuntu-latest
+    outputs:
+      has_test_db: ${{ steps.c.outputs.has_test_db }}
+    steps:
+      - id: c
+        env:
+          URL: ${{ secrets.TEST_SUPABASE_URL }}
+          ANON: ${{ secrets.TEST_SUPABASE_ANON_KEY }}
+          SERVICE: ${{ secrets.TEST_SUPABASE_SERVICE_KEY }}
+        run: |
+          if [ -n "$URL" ] && [ -n "$ANON" ] && [ -n "$SERVICE" ]; then
+            echo "has_test_db=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_test_db=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  python-offline:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: ml-service } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip }
+      - name: Install (CPU torch first, so pip does not pull the CUDA wheel)
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Offline tests (no network, no database)
+        run: python -m pytest -m "not db and not e2e" -rs
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - name: Self-checks + Vitest
+        run: npm run test:offline
+      - name: Build
+        env:
+          VITE_SUPABASE_URL: http://supabase.test
+          VITE_SUPABASE_ANON_KEY: ci-placeholder
+          VITE_ML_API_URL: http://api.test
+        run: npm run build
+      - name: No service_role key in the bundle (file:line only, never the value)
+        run: |
+          node -e '
+          const fs=require("fs"),path=require("path");let bad=0;
+          const walk=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(d,e.name)):[path.join(d,e.name)]);
+          for (const f of walk("dist")) { if(!/\.(js|html)$/.test(f)) continue;
+            fs.readFileSync(f,"utf8").split("\n").forEach((l,i)=>{
+              for (const m of l.matchAll(/eyJ[\w-]{8,}\.(eyJ[\w-]{8,})\.[\w-]{8,}/g)) {
+                try { if (JSON.parse(Buffer.from(m[1],"base64url")).role==="service_role") { console.log(`${f}:${i+1} service_role JWT`); bad++ } } catch {}
+              }
+              if (/sb_secret_[\w-]{20,}/.test(l)) { console.log(`${f}:${i+1} sb_secret key`); bad++ }
+            }) }
+          process.exit(bad?1:0)'
+
+  e2e:
+    needs: [secrets-check, frontend]
+    if: needs.secrets-check.outputs.has_test_db == 'true'
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Playwright (Supabase + ml-service mocked in the browser)
+        run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: { name: playwright-traces, path: frontend/test-results }
+
+  db:
+    needs: [secrets-check]
+    if: needs.secrets-check.outputs.has_test_db == 'true'
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: ml-service } }
+    env:
+      TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+      TEST_SUPABASE_ANON_KEY: ${{ secrets.TEST_SUPABASE_ANON_KEY }}
+      TEST_SUPABASE_SERVICE_KEY: ${{ secrets.TEST_SUPABASE_SERVICE_KEY }}
+      TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip }
+      - run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: RLS and constraint tests against the TEST branch
+        run: python -m pytest tests/db -m db -rs

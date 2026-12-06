@@ -7,7 +7,7 @@ import { useQuery } from './useQuery'
  * One row per district for the selected crop and season, with map geometry
  * attached — the shape six of the fifteen screens are built from.
  *
- * Returns a useQuery result whose `data` is already joined to the Voronoi cells,
+ * Returns a useQuery result whose `data` is already joined to the district polygons,
  * so a screen can hand it straight to <GovMap> and to a table without doing the
  * join twice and risking the two disagreeing about which districts exist.
  */

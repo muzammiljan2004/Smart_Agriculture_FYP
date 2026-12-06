@@ -1,4 +1,13 @@
 """Steps 5-7 end to end: growth stage, alerts (incl. drought), PDF report."""
+
+# QUARANTINED (see docs/test_plan.md). This script creates users
+# and farms in whatever SUPABASE_URL points at, which in ml-service/.env is the
+# LIVE project. Its coverage moved to tests/db/ (TEST_SUPABASE_* only). It now
+# refuses to run unless SUPABASE_URL is a local stack.
+import os as _os
+import sys as _sys
+if not _os.environ.get("SUPABASE_URL", "").startswith(("http://127.0.0.1", "http://localhost")):
+    _sys.exit("quarantined: point SUPABASE_URL at a local stack (supabase start) to run this")
 import json
 import os
 import pathlib

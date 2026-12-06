@@ -97,7 +97,8 @@ def _mask_and_index(img):
             .copyProperties(img, ["system:time_start", "CLOUDY_PIXEL_PERCENTAGE"]))
 
 
-def sentinel2_series(lat, lng, area_hectares, start, end, max_cloud=MAX_SCENE_CLOUD):
+def sentinel2_series(lat, lng, area_hectares, start, end, max_cloud=MAX_SCENE_CLOUD,
+                     geom=None):
     """[{date, ndvi, evi, ndwi, savi, nbr, cloud_pct, valid_px, source}], by date.
 
     ONE round trip for the whole series, not one per scene. The reduction is
@@ -111,7 +112,10 @@ def sentinel2_series(lat, lng, area_hectares, start, end, max_cloud=MAX_SCENE_CL
     an observation of nothing.
     """
     init()
-    geom = field_geometry(lat, lng, area_hectares)
+    # `geom` lets a drawn boundary replace the circle, as in sentinel1_series.
+    # Unmasked on purpose: app.cropcheck needs to see turf and roofs, which
+    # the land-cover mask in app.fieldmask would remove.
+    geom = geom if geom is not None else field_geometry(lat, lng, area_hectares)
 
     col = (ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
            .filterBounds(geom)

@@ -325,7 +325,8 @@ export default function DashboardPage({ farm, data, onNavigate, onAddFarm }) {
         </Card>
 
         <div className="lg:col-span-2">
-          <SuitabilityPanel data={suit} loading={!suit && !suitErr} error={suitErr} limit={5} />
+          <SuitabilityPanel data={suit} loading={!suit && !suitErr} error={suitErr} limit={5}
+                            check={data.check} />
         </div>
       </div>
 

@@ -195,7 +195,7 @@ export default function CropMonitoringPage({ farm, data, tab = 'growth', onTab }
       )}
 
       {tab === 'suitability' && (
-        <SuitabilityPanel data={suit} loading={!suit && !suitErr} error={suitErr} />
+        <SuitabilityPanel data={suit} loading={!suit && !suitErr} error={suitErr} check={data.check} />
       )}
     </div>
   )

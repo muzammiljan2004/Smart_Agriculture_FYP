@@ -22,10 +22,25 @@ export function useFarmData(farm) {
   const [suitErr, setSuitErr] = useState(null)
   const [series, setSeries] = useState(null)
   const [seriesErr, setSeriesErr] = useState(null)
+  const [check, setCheck] = useState(null)
+  const [checkErr, setCheckErr] = useState(null)
   const [fetching, setFetching] = useState(false)
   const [attempt, setAttempt] = useState(0)
 
   const id = farm?.id
+
+  // Crop check reads a year of imagery live (up to a minute the first time
+  // each day), so like suitability it never holds up the yield number.
+  useEffect(() => {
+    if (!id) return
+    let alive = true
+    setCheck(null)
+    setCheckErr(null)
+    getJSON('/farms/' + id + '/crop-check')
+      .then((d) => alive && setCheck(d))
+      .catch((e) => alive && setCheckErr(e.message))
+    return () => { alive = false }
+  }, [id, farm?.crop_type, farm?.planting_date])
 
   useEffect(() => {
     if (!id) return
@@ -83,7 +98,7 @@ export function useFarmData(farm) {
     }
   }, [id])
 
-  return { pred, err, suit, suitErr, series, seriesErr, fetching, refreshImagery }
+  return { pred, err, suit, suitErr, series, seriesErr, check, checkErr, fetching, refreshImagery }
 }
 
 /** Counts from 0 to `to` once, on mount and whenever `to` changes. */

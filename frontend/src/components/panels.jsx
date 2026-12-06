@@ -127,8 +127,69 @@ export function GrowthTracker({ g, compact = false }) {
   )
 }
 
-/** Crop suitability. `data` is the /suitability payload, unchanged. */
-export function SuitabilityPanel({ data, loading, error, limit }) {
+const CHECK_TONE = {
+  match: ['leaf', 'Matches'], mismatch: ['red', 'Doesn’t match'],
+  not_cropland: ['red', 'Not cropland'], weak: ['wheat', 'Weak canopy'],
+  unclear: ['grey', 'Unclear'], too_early: ['grey', 'Too early'],
+}
+
+/** Does a year of imagery fit the declared crop? `check` is /crop-check.
+ *  A warning only: the prediction is still shown, since the rules can be
+ *  wrong and the farmer knows their field. */
+export function CropCheck({ check, error, crop }) {
+  if (error) {
+    return (
+      <Card>
+        <CardHead title="Crop check" right="satellite pattern" />
+        <p className="mt-2 text-sm text-muted">Could not run the check: {error}</p>
+      </Card>
+    )
+  }
+  if (!check) {
+    return (
+      <Card>
+        <CardHead title="Crop check" right="satellite pattern" />
+        <p className="mt-2 text-sm text-muted">
+          Comparing a year of satellite images with a normal {crop} season… up to a minute
+          the first time each day.
+        </p>
+        <div className="mt-3 h-10 animate-pulse rounded-xl bg-leaf-50" />
+      </Card>
+    )
+  }
+  const [tone, label] = CHECK_TONE[check.status] ?? CHECK_TONE.unclear
+  const warn = tone === 'red'
+  return (
+    <Card className={warn ? 'ring-2 ring-red-200' : ''}>
+      <CardHead title="Crop check" right={<Badge tone={tone}>{label}</Badge>} />
+      <p className={'mt-2 text-sm font-medium ' + (warn ? 'text-red-700' : 'text-ink')}>
+        {check.headline}
+      </p>
+      <ul className="mt-2 space-y-1">
+        {[...(check.reasons ?? []), ...(check.notes ?? [])].map((r) => (
+          <li key={r} className="text-xs text-muted">• {r}</li>
+        ))}
+      </ul>
+      {warn && (
+        <p className="mt-3 text-xs text-muted">
+          {check.status === 'not_cropland'
+            ? 'Check the pin or boundary is on the field. Any prediction for this spot reflects the crop name, not the land.'
+            : `If the crop or sowing date was entered wrongly, correct it on the farm. If this really is ${crop}, ignore this warning.`}
+        </p>
+      )}
+      <p className="mt-3 text-[11px] text-muted">
+        {check.observations} clear Sentinel-2 images
+        {check.range && ` · ${fmtDate(check.range[0])} – ${fmtDate(check.range[1])}`} ·
+        rule-based, not a trained classifier
+      </p>
+    </Card>
+  )
+}
+
+/** Crop suitability. `data` is the /suitability payload, unchanged. `check`
+ *  is /crop-check: suitability reads soil and climate maps only, so on turf
+ *  or a rooftop it still ranks crops -- the banner says what is really there. */
+export function SuitabilityPanel({ data, loading, error, limit, check }) {
   if (loading) {
     return (
       <Card>
@@ -161,6 +222,13 @@ export function SuitabilityPanel({ data, loading, error, limit }) {
   return (
     <Card>
       <CardHead title="Crop suitability" right="FAO classes" />
+
+      {check?.status === 'not_cropland' && (
+        <p className="mt-3 rounded-xl bg-red-50 px-3.5 py-2.5 text-xs leading-relaxed text-red-700 ring-1 ring-red-200">
+          <strong className="font-semibold">{check.headline}</strong>{' '}
+          These ratings describe the soil and climate under it, not land ready to farm.
+        </p>
+      )}
 
       <p className="mt-2 text-sm text-muted">
         {land.texture} · pH {land.ph?.toFixed(2)} · sand {land.sand_pct?.toFixed(0)}% ·

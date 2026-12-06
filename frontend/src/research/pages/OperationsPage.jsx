@@ -6,7 +6,7 @@ import {
   Confirm, Console, JobChip, MetricSet, ModelPicker, RunReport, Select, StatusBadge,
 } from '../lib/rui'
 import {
-  MODEL_LABEL, MODEL_TYPES, STATUS_LABEL, TRAINABLE, UNTRAINABLE_REASON,
+  MODEL_LABEL, MODEL_TYPES, STATUS_LABEL,
   canPromote, canRun, canTrain,
 } from '../lib/access'
 import {
@@ -411,7 +411,6 @@ function ActionB({ profile, dims, versions, datasets, datasetsQ, onQueued, say }
 
   const list = versions.data || []
   const base = list.find((v) => v.id === parent[0]) || null
-  const trainable = TRAINABLE.includes(modelType)
   const isLstm = modelType === 'LSTM'
 
   // Each tree type has its own sensible depth: a forest grows deep trees, a
@@ -526,18 +525,6 @@ function ActionB({ profile, dims, versions, datasets, datasetsQ, onQueued, say }
               {' '}<code>ndvi_q1_mean … nbr_q5_mean</code> columns. Pick a dataset that carries
               them, such as the temporal experiment file; a flat file is refused with that reason.
             </p>
-          )}
-
-          {/* The brief wants all four types offered. CNN cannot be trained in
-              this environment, and saying so HERE is better than letting the
-              researcher wait for a job that fails. */}
-          {!trainable && (
-            <div className="err" style={{ marginTop: 10 }}>
-              <b>{modelType} cannot be trained in this deployment.</b>
-              {UNTRAINABLE_REASON[modelType]}. The type is offered because the
-              portal supports it; queueing it would produce a failed run with this
-              same message.
-            </div>
           )}
 
           {!datasetsQ.loading && datasets.length === 0 && (

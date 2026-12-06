@@ -7,3 +7,8 @@ __pycache__/
 tests/report-from-api.pdf
 *.pdf
 *.pre-crop-backup
+
+# Test output
+frontend/test-results/
+frontend/playwright-report/
+ml-service/.pytest_cache/

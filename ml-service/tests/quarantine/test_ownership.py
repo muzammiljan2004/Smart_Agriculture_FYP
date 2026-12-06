@@ -8,6 +8,15 @@ session on the client instance, so calling sign_in_with_password() on the
 shared service_role client silently downgrades it to that user for every later
 PostgREST call -- RLS then applies and service_role reads return nothing.
 """
+
+# QUARANTINED (see docs/test_plan.md). This script creates users
+# and farms in whatever SUPABASE_URL points at, which in ml-service/.env is the
+# LIVE project. Its coverage moved to tests/db/ (TEST_SUPABASE_* only). It now
+# refuses to run unless SUPABASE_URL is a local stack.
+import os as _os
+import sys as _sys
+if not _os.environ.get("SUPABASE_URL", "").startswith(("http://127.0.0.1", "http://localhost")):
+    _sys.exit("quarantined: point SUPABASE_URL at a local stack (supabase start) to run this")
 import os
 import pathlib
 import re
