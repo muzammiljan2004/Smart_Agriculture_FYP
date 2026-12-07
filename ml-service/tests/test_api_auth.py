@@ -226,7 +226,7 @@ def test_cors_deployed_origin_configurable(client, monkeypatch):
 
 
 # --------------------------------------------------------------- Earth Engine failures
-@pytest.mark.parametrize("mode,status", [("timeout", 503), ("auth", 503), ("empty", 404),
+@pytest.mark.parametrize("mode,status", [("timeout", 504), ("auth", 503), ("empty", 404),
                                          ("cloudy", 404)])
 def test_imagery_refresh_failures_are_readable(client, seed_farm, fake_ee, mode, status):
     f = seed_farm()
@@ -234,18 +234,20 @@ def test_imagery_refresh_failures_are_readable(client, seed_farm, fake_ee, mode,
     r = client.get(f"/farms/{f['id']}/timeseries?refresh=true", headers=bearer(FARMER_A))
     assert r.status_code == status
     assert isinstance(r.json()["detail"], str) and r.json()["detail"]
+    if mode == "timeout":
+        assert "check your internet connection" in r.json()["detail"].lower()
 
 
-@pytest.mark.parametrize("mode", ["timeout", "auth"])
-def test_crop_check_ee_failure_is_503(client, seed_farm, fake_ee, mode):
+@pytest.mark.parametrize("mode,status", [("timeout", 504), ("auth", 503)])
+def test_crop_check_ee_failure_is_readable(client, seed_farm, fake_ee, mode, status):
     f = seed_farm()
     fake_ee.mode = mode
     r = client.get(f"/farms/{f['id']}/crop-check", headers=bearer(FARMER_A))
-    assert r.status_code == 503
+    assert r.status_code == status and "Earth Engine unavailable" not in r.json()["detail"]
 
 
-@pytest.mark.parametrize("mode", ["timeout", "auth"])
-def test_suitability_ee_down_is_503(client, seed_farm, fake_ee, mode):
+@pytest.mark.parametrize("mode,status", [("timeout", 504), ("auth", 503)])
+def test_suitability_ee_down_is_readable(client, seed_farm, fake_ee, mode, status):
     from fastapi.testclient import TestClient
 
     from app import main
@@ -254,7 +256,40 @@ def test_suitability_ee_down_is_503(client, seed_farm, fake_ee, mode):
     fake_ee.mode = mode
     r = TestClient(main.app, raise_server_exceptions=False).get(
         f"/farms/{f['id']}/suitability", headers=bearer(FARMER_A))
-    assert r.status_code == 503 and r.json().get("detail")
+    assert r.status_code == status and r.json().get("detail")
+
+
+@pytest.mark.parametrize("err,status,words", [
+    ("timeout", 504, "check your internet connection"),
+    ("quota", 503, "quota is limited"),
+    ("busy", 503, "another satellite request"),
+    ("offline", 503, "could not reach"),
+])
+def test_ee_errors_become_actionable_messages(err, status, words):
+    from app import gee, main
+
+    e = {"timeout": TimeoutError("no response after 45s wall clock"),
+         "quota": RuntimeError("Too Many Requests: Exceeded Earth Engine concurrency limit"),
+         "busy": gee.EEBusy("another satellite request is still running"),
+         "offline": ConnectionError("Failed to establish a new connection")}[err]
+    h = main.ee_error(e)
+    assert h.status_code == status and words in h.detail.lower()
+
+
+def test_ee_lock_wait_is_bounded(monkeypatch):
+    """A stuck call holding the line must turn the next one into EEBusy quickly,
+    not leave it queued for minutes."""
+    from app import gee
+
+    monkeypatch.setattr(gee, "INTERACTIVE", True)
+    monkeypatch.setattr(gee, "INTERACTIVE_TIMEOUT_SECONDS", 1)
+    gee._EE_LOCK.acquire()
+    try:
+        with pytest.raises(gee.EEBusy):
+            gee.with_retry(lambda: 1)
+    finally:
+        gee._EE_LOCK.release()
+    assert gee.with_retry(lambda: 2) == 2
 
 
 def test_gee_deadline_does_not_hang():

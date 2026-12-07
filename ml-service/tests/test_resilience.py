@@ -48,3 +48,14 @@ def test_alert_failure_does_not_block_prediction(client, seed_farm, monkeypatch)
     f = seed_farm()
     r = client.get(f"/farms/{f['id']}/predict", headers=bearer(FARMER_A))
     assert r.status_code == 200 and r.json()["alerts"] == []
+
+
+def test_masked_series_chunks_cover_the_window_exactly():
+    """A drawn-boundary fetch is split into date chunks so no single Earth Engine
+    request runs past the deadline; the chunks must tile the window exactly."""
+    from app.fieldmask import date_chunks
+
+    c = date_chunks("2026-02-01", "2026-12-07", days=45)
+    assert c[0][0] == "2026-02-01" and c[-1][1] == "2026-12-07"
+    assert all(a < b for a, b in c) and all(c[i][1] == c[i + 1][0] for i in range(len(c) - 1))
+    assert date_chunks("2026-02-01", "2026-02-01") == []

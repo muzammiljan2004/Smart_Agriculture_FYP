@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { API, authHeader, getJSON, readBody } from '../lib/api'
+import { getJSON } from '../lib/api'
 
 /** Prediction, suitability and the field time series for one farm.
  *
@@ -85,13 +85,12 @@ export function useFarmData(farm) {
     if (!id) return
     setFetching(true)
     try {
-      const r = await fetch(API + '/farms/' + id + '/timeseries?refresh=true',
-        { headers: await authHeader() })
-      await readBody(r)
+      // Just above the service's own worst case (~3 min), so its specific
+      // error arrives first whenever the network is up.
+      await getJSON('/farms/' + id + '/timeseries?refresh=true', { timeoutMs: 210_000 })
       setAttempt((n) => n + 1)
     } catch (e) {
-      setErr(e.message === 'Failed to fetch'
-        ? `Cannot reach the service at ${API}.` : e.message)
+      setErr(e.message)
     } finally {
       setFetching(false)
     }

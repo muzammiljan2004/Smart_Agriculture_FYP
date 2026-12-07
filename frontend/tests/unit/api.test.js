@@ -21,8 +21,21 @@ describe('api.js', () => {
   it('returns the JSON body on 2xx', async () => {
     respond(200, { ok: 1 })
     await expect(getJSON('/x')).resolves.toEqual({ ok: 1 })
-    expect(fetch).toHaveBeenCalledWith('http://api.test/x',
-      { headers: { Authorization: 'Bearer tok' } })
+    expect(fetch).toHaveBeenCalledWith('http://api.test/x', expect.objectContaining(
+      { headers: { Authorization: 'Bearer tok' }, signal: expect.any(AbortSignal) }))
+  })
+
+  it('a request that never answers becomes a check-your-connection message', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(
+      new DOMException('The operation timed out.', 'TimeoutError'))
+    await expect(getJSON('/x')).rejects.toThrow(/check your internet connection/i)
+  })
+
+  it('offline is reported before trying', async () => {
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    const f = vi.spyOn(globalThis, 'fetch')
+    await expect(getJSON('/x')).rejects.toThrow(/offline/i)
+    expect(f).not.toHaveBeenCalled()
   })
 
   it('throws FastAPI string detail as the message', async () => {

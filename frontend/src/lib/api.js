@@ -20,15 +20,27 @@ export const authHeader = async () => {
  * and tells the user nothing, so it is renamed here once rather than in every
  * caller.
  */
-export async function getJSON(path) {
+export async function getJSON(path, { timeoutMs = 150_000 } = {}) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('You are offline. Check your internet connection and try again.')
+  }
   let r
   try {
-    r = await fetch(API + path, { headers: await authHeader() })
+    r = await fetch(API + path, {
+      headers: await authHeader(),
+      // The service gives up on a slow Earth Engine first and says why; this
+      // only catches a request that never answers at all (dropped network).
+      signal: AbortSignal.timeout(timeoutMs),
+    })
   } catch (e) {
+    if (e.name === 'TimeoutError' || e.name === 'AbortError') {
+      throw new Error('This is taking too long. Check your internet connection and ' +
+                      'try again in a few minutes.')
+    }
     if (e.message === 'Failed to fetch') {
       throw new Error(
-        `Cannot reach the prediction service at ${API}. Is it running? ` +
-        `(cd ml-service && uvicorn app.main:app --reload)`
+        `Cannot reach the prediction service at ${API}. Check your internet connection, ` +
+        `or that the service is running (cd ml-service && uvicorn app.main:app --reload).`
       )
     }
     throw e

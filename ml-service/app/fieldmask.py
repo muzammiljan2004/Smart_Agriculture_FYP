@@ -37,6 +37,7 @@ so rows from different masking can never be pooled.
 from __future__ import annotations
 
 import math
+from datetime import date, timedelta
 
 import numpy as np
 
@@ -69,6 +70,10 @@ LOW_CONFIDENCE_WIDEN = 1.5                  # interval half-width multiplier on 
 SIMPLIFY_VERTICES = 60                      # simplify server-side above this many corners
 SIMPLIFY_TOL_M = 2.0
 MAX_SCENE_CLOUD = 60                        # as app.field
+# Per-date rows are fetched this many days per request. A whole season in one
+# getInfo (~150 dates x four reductions each) ran past the 300 s deadline under
+# Earth Engine's restricted mode and failed on every retry.
+CHUNK_DAYS = 45
 
 # Columns this module adds to a stored row. Both the inference store and the
 # training CSV write exactly these, which the parity test asserts.
@@ -312,6 +317,45 @@ def _meta_out(meta):
     return meta
 
 
+def date_chunks(start, end, days=CHUNK_DAYS):
+    """[(a, b), ...] ISO pairs covering [start, end) with no gap or overlap,
+    in the half-open form ee's filterDate takes."""
+    a, end = date.fromisoformat(str(start)[:10]), date.fromisoformat(str(end)[:10])
+    out = []
+    while a < end:
+        b = min(a + timedelta(days=days), end)
+        out.append((a.isoformat(), b.isoformat()))
+        a = b
+    return out
+
+
+def _fetch(meta, col, to_feature, start, end, what):
+    """(meta, [feature dicts]): the static mask summary in one request, then the
+    per-date rows CHUNK_DAYS at a time, each its own request with its own retry
+    and deadline. No rows are fetched for a mask with nothing valid in it."""
+    import time
+
+    import ee
+
+    from app import gee
+    from app.gee import with_retry
+
+    t0 = time.monotonic()
+    m = with_retry(lambda: ee.Dictionary(meta).getInfo(), what=f"{what} mask")
+    if not m.get("valid_px_static"):
+        return m, []
+    feats = []
+    for a, b in date_chunks(start, end):
+        if gee.INTERACTIVE and time.monotonic() - t0 > gee.INTERACTIVE_BUDGET_SECONDS:
+            raise TimeoutError(f"{what} still incomplete after "
+                               f"{gee.INTERACTIVE_BUDGET_SECONDS}s")
+        sub = col.filterDate(a, b)
+        feats += with_retry(
+            lambda: ee.FeatureCollection(sub.map(to_feature)).toList(400).getInfo(),
+            what=f"{what} {a}..{b}")
+    return m, feats
+
+
 def masked_field_series(geojson, start, end):
     """Sentinel-2 per-date rows over the masked polygon, plus the static meta.
 
@@ -322,7 +366,6 @@ def masked_field_series(geojson, start, end):
 
     from app.crops import INDEX_FEATURES
     from app.field import _by_date, _mask_and_index
-    from app.gee import with_retry
 
     region = ee_region(geojson)
     mask, used, meta = ee_static_mask(region, start, end, "S2")
@@ -336,14 +379,10 @@ def masked_field_series(geojson, start, end):
                           .set("date", ee.Date(img.get("system:time_start")).format("YYYY-MM-dd"))
                           .set("cloud_pct", img.get("CLOUDY_PIXEL_PERCENTAGE")))
 
-    # toList, not the FeatureCollection itself: nested inside a Dictionary, a
-    # FeatureCollection serialises as its schema only -- no features -- and
-    # every field came back with zero rows. MAX_DATES bounds the list.
-    MAX_DATES = 400
-    raw = with_retry(lambda: ee.Dictionary({
-        "meta": meta, "rows": ee.FeatureCollection(col.map(to_feature)).toList(MAX_DATES)}
-    ).getInfo(), what="masked field series")
-    m = _meta_out(raw["meta"])
+    # toList, not the FeatureCollection itself: a FeatureCollection can
+    # serialise as its schema only -- no features. 400 bounds each chunk.
+    meta_raw, feats = _fetch(meta, col, to_feature, start, end, "masked field series")
+    m = _meta_out(meta_raw)
     if not m["valid_px_static"]:
         raise NothingValid(
             "No crop pixels remain inside this boundary after excluding roads, buildings, "
@@ -351,7 +390,7 @@ def masked_field_series(geojson, start, end):
             "boundary is drawn on the field itself.")
 
     rows = []
-    for f in raw["rows"]:
+    for f in feats:
         p = f["properties"]
         row = _row(p, INDEX_FEATURES)
         if all(row[k] is None for k in INDEX_FEATURES):
@@ -395,7 +434,6 @@ def masked_landsat_series(geojson, start, end):
 
     from app import landsat
     from app.field import _by_date
-    from app.gee import with_retry
 
     region = ee_region(geojson)
     mask, used, meta = ee_static_mask(region, start, end, "LANDSAT")
@@ -408,15 +446,13 @@ def masked_landsat_series(geojson, start, end):
                           .set("cloud_pct", img.get("CLOUD_COVER"))
                           .set("spacecraft", img.get("SPACECRAFT_ID")))
 
-    raw = with_retry(lambda: ee.Dictionary({
-        "meta": meta, "rows": ee.FeatureCollection(col.map(to_feature)).toList(400)}
-    ).getInfo(), what="masked landsat series")
-    m = _meta_out(raw["meta"])
+    meta_raw, feats = _fetch(meta, col, to_feature, start, end, "masked landsat series")
+    m = _meta_out(meta_raw)
     if not m["valid_px_static"]:
         raise NothingValid("No crop pixels remain inside this boundary at Landsat's 30 m "
                            "resolution after masking.")
     rows = []
-    for f in raw["rows"]:
+    for f in feats:
         p = f["properties"]
         row = _row(p, bands)
         if all(row[k] is None for k in landsat.INDICES):

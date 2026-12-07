@@ -1,4 +1,5 @@
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -21,6 +22,9 @@ from app.field import no_crop
 # Row count is necessary, not sufficient -- tomato has 192 rows and still
 # scores negative -- which is why per_crop_r2 is checked separately below.
 MIN_ROWS_CONFIDENT = 150
+# "Fetch satellite imagery" skips the Landsat half when Sentinel alone took
+# longer than this: one button press should not wait out two slow fetches.
+LANDSAT_SKIP_AFTER_S = 60
 from app.growth import default_sowing_date, growth_stage
 from app import report
 
@@ -46,6 +50,10 @@ async def lifespan(app: FastAPI):
     """Load the pickle once at startup, not per request -- unpickling a
     200-tree forest on every call would dominate the response time."""
     global _bundle, MODEL_PATH
+    # A person is waiting on every Earth Engine call this process makes: short
+    # deadlines and no retries, so a slow Google answers with an error, not a spinner.
+    from app import gee
+    gee.INTERACTIVE = True
     # Resolved again here: .env is loaded by app.db after this module's import.
     # No file is ever renamed or overwritten to change which model is live.
     MODEL_PATH = model_path()
@@ -114,6 +122,29 @@ def current_user_id(authorization: str = Header(None)) -> str:
     if not res or not res.user:
         raise HTTPException(401, "invalid or expired token")
     return res.user.id
+
+
+def ee_error(e: Exception, what: str = "Satellite data") -> HTTPException:
+    """An Earth Engine failure as something a farmer can act on. The raw error
+    is printed to the log by the caller, never shown on the page."""
+    from app.gee import EEBusy
+
+    msg = str(e).lower()
+    if isinstance(e, EEBusy):
+        return HTTPException(503, "Another satellite request is still running. "
+                                  "Wait a minute and try again.")
+    if isinstance(e, TimeoutError) or "timed out" in msg or "deadline" in msg:
+        return HTTPException(504, "The satellite service (Google Earth Engine) did not "
+                                  "answer in time. Check your internet connection and "
+                                  "try again in a few minutes.")
+    if any(s in msg for s in ("too many requests", "quota", "concurrency", "restricted mode")):
+        return HTTPException(503, "The satellite service is busy right now (our Earth "
+                                  "Engine quota is limited). Try again in a few minutes.")
+    if isinstance(e, ConnectionError) or (isinstance(e, OSError)
+                                          and not isinstance(e, PermissionError)):
+        return HTTPException(503, "Could not reach the satellite service. Check your "
+                                  "internet connection and try again.")
+    return HTTPException(503, f"{what} could not be fetched right now. Try again later.")
 
 
 def owned_farm(farm_id: str, user_id: str):
@@ -876,8 +907,7 @@ def farm_suitability(farm_id: str, user_id: str = Depends(current_user_id)):
         # Earth Engine (soil) or Open-Meteo (climate) down, slow or refusing.
         # The first profile build needs both; say so instead of a bare 500.
         print(f"[suitability] land profile failed for {farm_id[:8]}: {e}")
-        raise HTTPException(503, "Soil and climate data could not be fetched right now "
-                                 "(Earth Engine or Open-Meteo unavailable). Try again later.")
+        raise ee_error(e, "Soil and climate data")
 
     results = suitability.assess(profile, district=farm_row["district"])
     soil = profile["soil"]
@@ -932,7 +962,7 @@ def farm_crop_check(farm_id: str, user_id: str = Depends(current_user_id)):
                 geojson, farm_row["crop_type"], sown)
         except Exception as e:                       # noqa: BLE001
             print(f"[crop-check] failed for {farm_id[:8]}: {e}")
-            raise HTTPException(503, f"Earth Engine unavailable: {e}")
+            raise ee_error(e, "The crop check")
     return {"farm_id": farm_id, **_crop_checks[key]}
 
 
@@ -1099,6 +1129,7 @@ def farm_timeseries(farm_id: str, start: str = None, end: str = None,
         from app.fieldmask import NothingValid, masked_polygon_series
         from app.gee import NoImagery
 
+        t0 = time.monotonic()
         try:
             sown, a, b = _field_window(farm_row, start, end)
         except InvalidSowingDate as e:
@@ -1118,7 +1149,7 @@ def farm_timeseries(farm_id: str, start: str = None, end: str = None,
             # A GEE outage must not take down a route that can still serve
             # what is already stored.
             print(f"[timeseries] refresh failed for {farm_id[:8]}: {e}")
-            raise HTTPException(503, f"Earth Engine unavailable: {e}")
+            raise ee_error(e, "Satellite imagery")
         _store_series(farm_id, rows, marker)
 
         # A served model that reads Landsat needs this farm's Landsat rows too,
@@ -1127,7 +1158,12 @@ def farm_timeseries(farm_id: str, start: str = None, end: str = None,
         # and /predict then fills the Landsat columns from training medians
         # with its "no Landsat scene" caveat.
         from app import landsat_features as lf
-        if set(_bundle["feature_names"]) & set(lf.ALL):
+        if time.monotonic() - t0 > LANDSAT_SKIP_AFTER_S:
+            # Earth Engine is slow today; the farmer has waited long enough.
+            # /predict fills Landsat with training medians and says so.
+            print(f"[timeseries] {farm_id[:8]}: Sentinel took {time.monotonic() - t0:.0f}s, "
+                  f"Landsat skipped (GET /farms/{{id}}/landsat?refresh=true to fetch it)")
+        elif set(_bundle["feature_names"]) & set(lf.ALL):
             try:
                 _refresh_landsat(farm_row, geojson, marker, a, b)
             except Exception as e:                   # noqa: BLE001
@@ -1237,7 +1273,7 @@ def farm_landsat(farm_id: str, refresh: bool = False,
             raise HTTPException(422, str(e))
         except Exception as e:                       # noqa: BLE001
             print(f"[landsat] refresh failed for {farm_id[:8]}: {e}")
-            raise HTTPException(503, f"Earth Engine unavailable: {e}")
+            raise ee_error(e, "Landsat imagery")
 
     ls = (db().table("landsat_observations")
           .select("date, " + ", ".join(_LANDSAT_COLS))
@@ -1294,7 +1330,7 @@ def farm_mask_preview(farm_id: str, refresh: bool = False,
         png, bounds, meta = mask_preview(geojson, a, b)
     except Exception as e:                           # noqa: BLE001
         print(f"[mask-preview] failed for {farm_id[:8]}: {e}")
-        raise HTTPException(503, f"Earth Engine unavailable: {e}")
+        raise ee_error(e, "The field mask preview")
     b64 = base64.b64encode(png).decode()
     meta = {**meta, "window": [a, b], "drawn_area_ha": farm_row.get("area_ha")}
     db().table("field_mask_previews").upsert({

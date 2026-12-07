@@ -123,6 +123,22 @@ def get_district_geometry(standardized_name: str):
 # socket 58 rows into rice while the caller waited for a row that never came.
 GEE_TIMEOUT_SECONDS = 300
 
+# The API serves a farmer watching a spinner; a batch script can wait. app.main
+# turns INTERACTIVE on at startup: each call then gets INTERACTIVE_TIMEOUT_SECONDS
+# and no retry, and a multi-request fetch stops at INTERACTIVE_BUDGET_SECONDS,
+# so the page gets a clear error instead of loading for many minutes.
+INTERACTIVE = False
+INTERACTIVE_TIMEOUT_SECONDS = 45
+INTERACTIVE_BUDGET_SECONDS = 90
+
+
+def call_timeout() -> int:
+    return INTERACTIVE_TIMEOUT_SECONDS if INTERACTIVE else GEE_TIMEOUT_SECONDS
+
+
+class EEBusy(RuntimeError):
+    """Another Earth Engine call held the line for the whole wait."""
+
 
 @lru_cache(maxsize=1)
 def init():
@@ -138,9 +154,11 @@ def init():
     # the API's concurrent requests (dashboard: imagery + crop check +
     # suitability at once) shared one SSL socket across threads, and the
     # worker died with native heap corruption (0xc0000374) and no traceback.
-    socket.setdefaulttimeout(GEE_TIMEOUT_SECONDS)
+    socket.setdefaulttimeout(call_timeout())
     ee.Initialize(project=os.environ["GEE_PROJECT"])
-    ee.data.setDeadline(GEE_TIMEOUT_SECONDS * 1000)
+    # The HTTP deadline matches the wall-clock one, so an abandoned call ends
+    # (and frees the lock below) when its caller gives up, not minutes later.
+    ee.data.setDeadline(call_timeout() * 1000)
 
 
 # One Earth Engine call at a time across the whole process. Restricted mode
@@ -148,11 +166,6 @@ def init():
 # parallel dashboard calls only bought 429s and retries.
 # ponytail: global lock, a small semaphore if the quota tier ever allows concurrency.
 _EE_LOCK = threading.Lock()
-
-
-def _locked(fn):
-    with _EE_LOCK:
-        return fn()
 
 
 def _call_with_deadline(fn, seconds):
@@ -204,16 +217,23 @@ def with_retry(fn, *, attempts=3, what="earth engine call"):
     attempt, and retrying it three times just triples the wait before the
     caller gets the error it needed to see.
     """
+    seconds = call_timeout()
+    if INTERACTIVE:
+        attempts = 1                 # the farmer can press the button again
     for attempt in range(1, attempts + 1):
+        if not _EE_LOCK.acquire(timeout=seconds):
+            raise EEBusy("another satellite request is still running")
         try:
-            return _call_with_deadline(lambda: _locked(fn), GEE_TIMEOUT_SECONDS)
+            return _call_with_deadline(fn, seconds)
         except (socket.timeout, TimeoutError, OSError, ConnectionError) as e:
             if attempt == attempts:
                 raise
             wait = 2 ** attempt
             print(f"  [gee] {what} failed ({type(e).__name__}: {e}); "
                   f"retry {attempt}/{attempts - 1} in {wait}s")
-            time.sleep(wait)
+        finally:
+            _EE_LOCK.release()
+        time.sleep(wait)
 
 
 def _mask_clouds(img):
