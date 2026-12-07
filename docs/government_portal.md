@@ -68,7 +68,7 @@ Loads, from data already in the repository:
 |---|---|---|
 | `gov_satellite_indices` | 2378 | Real Sentinel-2 seasonal composites (GEE) |
 | `gov_yield_actuals` | 2378 | Real reported yields, with per-row provenance |
-| `gov_yield_predictions` | 2247 | Real `app/model.pkl` output — 542 out-of-sample |
+| `gov_yield_predictions` | 2378 | Real output of the production model (`app/model_temporal_landsat.pkl`, the one every portal uses) — 561 out-of-sample |
 | `gov_risk_alerts` | 23 | Documented NDVI-deviation rule |
 | `gov_subsidy_recommendations` | 18 | The brief's two-condition targeting rule |
 | `gov_datasets` | 6 | Provenance records, counts read back from the above |

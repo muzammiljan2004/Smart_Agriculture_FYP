@@ -44,6 +44,8 @@ source .venv/bin/activate
 ```bash
 pip install -r requirements.txt
 cp .env.example .env                              # fill in the values
+python -m scripts.train_temporal_landsat --save   # builds the production model
+                                                  # app/model_temporal_landsat.pkl
 python -m scripts.train_real                      # builds app/model.pkl from the
                                                   # committed real dataset (~30s,
                                                   # no GEE credentials needed)
@@ -185,11 +187,14 @@ python -m scripts.train_temporal_landsat --save   # writes app/model_temporal_la
 python -m tests.test_temporal_landsat             # offline: served input == training input
 ```
 
-`model.pkl` stays the default. To serve the new model, set `ML_MODEL` in
-`ml-service/.env` and restart uvicorn; unset it to switch back:
+**This is the production model for every portal.** `app/main.py`
+`PRODUCTION_MODEL` names it; the farmer API serves it, and
+`scripts.seed_gov_portal` / `scripts.refresh_gov_season` load the same file for
+the government and researcher tables (`gov_yield_predictions`). To fall back to
+the 5-index forest everywhere, set in `ml-service/.env` and restart:
 
 ```
-ML_MODEL=model_temporal_landsat.pkl
+ML_MODEL=model.pkl
 ```
 
 With it served, "Fetch satellite imagery" (`/timeseries?refresh=true`) also
