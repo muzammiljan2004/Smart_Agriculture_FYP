@@ -25,7 +25,19 @@ from app.growth import default_sowing_date, growth_stage
 from app import report
 
 FEATURES = INDEX_FEATURES
-MODEL_PATH = Path(__file__).parent / "model.pkl"
+# The one model every portal uses: farmer predictions here, and the government
+# and researcher tables through scripts.seed_gov_portal / refresh_gov_season,
+# which load model_path() too. Best of the experiment grid (leave-one-season-out
+# mean per-crop R2 0.289 vs 0.113 for model.pkl). ML_MODEL overrides it, e.g.
+# ML_MODEL=model.pkl to fall back to the 5-index forest.
+PRODUCTION_MODEL = "model_temporal_landsat.pkl"
+
+
+def model_path() -> Path:
+    return Path(__file__).parent / Path(os.environ.get("ML_MODEL") or PRODUCTION_MODEL).name
+
+
+MODEL_PATH = model_path()
 _bundle = None
 
 
@@ -34,15 +46,14 @@ async def lifespan(app: FastAPI):
     """Load the pickle once at startup, not per request -- unpickling a
     200-tree forest on every call would dominate the response time."""
     global _bundle, MODEL_PATH
-    # ML_MODEL names a bundle in app/ to serve instead of model.pkl, e.g.
-    # ML_MODEL=model_temporal_landsat.pkl. Unset it to switch back; no file is
-    # ever renamed or overwritten to change which model is live.
-    if os.environ.get("ML_MODEL"):
-        MODEL_PATH = MODEL_PATH.parent / Path(os.environ["ML_MODEL"]).name
+    # Resolved again here: .env is loaded by app.db after this module's import.
+    # No file is ever renamed or overwritten to change which model is live.
+    MODEL_PATH = model_path()
     if not MODEL_PATH.exists():
-        # model.pkl is deliberately NOT committed: it is 30s of CPU away from
-        # data/training_data_real.csv, which IS committed.
-        how = "python -m scripts.train_real"
+        # Models are deliberately NOT committed: each is CPU minutes away from
+        # the committed CSVs, with a fixed seed.
+        how = ("python -m scripts.train_temporal_landsat --save"
+               if MODEL_PATH.name == PRODUCTION_MODEL else "python -m scripts.train_real")
         raise RuntimeError(f"{MODEL_PATH} missing. Run: {how}")
     _bundle = joblib.load(MODEL_PATH)
     missing = [c for c in CROPS if c not in _bundle["trained_crops"]]

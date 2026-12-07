@@ -12,8 +12,12 @@ after a season:
   gov_satellite_indices   the district's median composite over the crop's
                           observation window SO FAR (Earth Engine, same
                           fetch, scale and window as the training set)
-  gov_yield_predictions   model.pkl on that composite, out_of_sample, with
-                          lead_days = days left to the expected harvest
+  gov_yield_predictions   the production model (app.main.model_path(), the one
+                          every portal uses) on that composite plus the
+                          district's per-date Sentinel-2 and Landsat series
+                          (temporal + Landsat columns, same functions as the
+                          training rows), out_of_sample, with lead_days =
+                          days left to the expected harvest
   gov_risk_alerts         seed_gov_portal's z-score rule, unchanged
 
 TWO GUARDS, because the model and the alert history were built from
@@ -26,12 +30,14 @@ with the crop's health, so:
   * no risk alert until the window is complete (coverage 1.0): a partial
     composite against full-season history would raise false droughts.
 
-Composites are cached in data/gov_season_composites.csv, keyed on the window
-end actually used, so a re-run fetches only what has changed. Earth Engine is
+Composites are cached in data/gov_season_composites.csv and series features in
+data/gov_season_features.csv, both keyed on the window end actually used, so a
+re-run fetches only what has changed. Earth Engine is
 the slow part (34 districts x the crops whose window is open).
 """
 import argparse
 import csv
+import json
 from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path
@@ -47,6 +53,8 @@ CACHE = ROOT / "data" / "gov_season_composites.csv"
 CACHE_COLS = ["district", "season", "crop_type", *INDEX_FEATURES, "window_start",
               "window_end", "used_end", "coverage", "n_images", "scale", "fetched_on"]
 SOURCE = "Sentinel-2 L2A median composite over the crop window to date (Google Earth Engine)"
+FEATURE_CACHE = ROOT / "data" / "gov_season_features.csv"
+FEATURE_COLS = ["district", "season", "crop_type", "used_end", "features"]
 MIN_WINDOW_DAYS = 21          # fewer days than this is not a composite worth storing
 
 
@@ -78,16 +86,39 @@ def lead_days(crop, season, used_end):
     return max(0, min(365, (expected_harvest(crop, season) - used_end).days))
 
 
+def vector(bundle, crop, idx, extra):
+    """The model's input row BY NAME, as app.main.build_vector: a feature the
+    source observed nothing for (None) gets the bundle's training median; one
+    that was never computed (absent) refuses the row -> None."""
+    imp = bundle.get("impute") or {}
+    row = []
+    for n in bundle["feature_names"]:
+        if n in idx:
+            v = idx[n]
+        elif n.startswith("crop_"):
+            v = 1.0 if n == f"crop_{crop}" else 0.0
+        elif n in extra:
+            v = imp.get(n) if extra[n] is None else extra[n]
+        else:
+            return None
+        if v is None:
+            return None
+        row.append(float(v))
+    return row
+
+
 def predict_rows(bundle, items):
-    """[(meta, indices)] -> gov_yield_predictions rows, interval as app/main.py."""
-    names = list(bundle["feature_names"])
+    """[(meta, indices, crop[, extra])] -> gov_yield_predictions rows, interval
+    as app/main.py. `extra` carries the temporal + Landsat columns."""
     trained = {str(c) for c in bundle["trained_crops"]}
     keep, X = [], []
-    for meta, idx, crop in items:
+    for meta, idx, crop, *rest in items:
         if crop not in trained or any(idx.get(k) is None for k in INDEX_FEATURES):
             continue
-        X.append([idx[n] if n in idx else (1.0 if n == f"crop_{crop}" else 0.0)
-                  for n in names])
+        vec = vector(bundle, crop, idx, rest[0] if rest else {})
+        if vec is None:
+            continue
+        X.append(vec)
         keep.append(meta)
     if not X:
         return []
@@ -130,6 +161,64 @@ def write_cache(rows):
         w = csv.DictWriter(fh, fieldnames=CACHE_COLS)
         w.writeheader()
         w.writerows(rows)
+
+
+def read_features():
+    if not FEATURE_CACHE.exists():
+        return {}
+    with FEATURE_CACHE.open(newline="", encoding="utf-8") as fh:
+        return {(r["district"], r["season"], r["crop_type"], r["used_end"]):
+                json.loads(r["features"]) for r in csv.DictReader(fh)}
+
+
+def write_features(feats):
+    with FEATURE_CACHE.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=FEATURE_COLS)
+        w.writeheader()
+        for (d, s, c, e), f in sorted(feats.items()):
+            w.writerow({"district": d, "season": s, "crop_type": c, "used_end": e,
+                        "features": json.dumps(f)})
+
+
+def series_features(bundle, names, crop, season, start, end):
+    """{district: {temporal + Landsat columns}} over start..end, for one crop.
+
+    One Earth Engine request per source for every district at once, with the
+    training fetchers (500 m district reductions), then the same feature
+    functions the training rows were built with: app.temporal over the FULL
+    season window (segments are fractions of it), app.landsat_features with
+    the bundle's own LST baseline.
+    """
+    from app import landsat_features as lf
+    from app.temporal import temporal_features
+    from scripts.build_temporal_features import MIN_VALID_PX
+    from scripts.fetch_landsat_observations import fetch_window
+    from scripts.fetch_temporal_observations import fetch_unit
+
+    w0, w1 = (date.fromisoformat(x) for x in season_window(crop, season))
+    stop = min(w1, end + timedelta(days=1)).isoformat()      # filterDate end is exclusive
+    s2, _, _ = fetch_unit(names, start.isoformat(), stop)
+    try:
+        ls, _, _ = fetch_window(names, start.isoformat(), stop)
+    except Exception as e:                                   # noqa: BLE001 - none is an observation
+        print(f"    landsat: {e}; Landsat columns get training medians")
+        ls = []
+    min_px = (bundle.get("landsat") or {}).get("district_min_px", MIN_VALID_PX)
+    out = {}
+    for d in names:
+        s2_d = [r for r in s2 if r["district"] == d]
+        obs = sorted(({"date": date.fromisoformat(r["date"][:10]), "cloud_pct": r.get("cloud_pct"),
+                       "valid_px": int(r.get("valid_px") or 0),
+                       **{k: r.get(k) for k in INDEX_FEATURES}}
+                      for r in s2_d if int(r.get("valid_px") or 0) >= MIN_VALID_PX),
+                     key=lambda o: o["date"])
+        f = temporal_features(obs, w0, w1)
+        f.update(lf.with_anomaly(
+            lf.window_features([r for r in ls if r["district"] == d], s2_d, w0.isoformat(),
+                               w1.isoformat(), ls_min_px=min_px, s2_min_px=MIN_VALID_PX),
+            d, crop, bundle.get("lst_baseline")))
+        out[d] = f
+    return out
 
 
 def fetch(district, crop, start, end):
@@ -203,6 +292,29 @@ def main():
     write_cache(list(by_key.values()))
     print(f"fetched {fetched}, reused {reused} from {CACHE.name}")
 
+    # Temporal + Landsat columns, for a model that reads them. Per crop, every
+    # district in one request per source; only for windows far enough along to
+    # be forecast, and only where the cache lacks this window end.
+    feats = read_features()
+    if "temporal" in bundle:
+        by_crop = defaultdict(list)
+        for dist, crop, start, end, cov in plan:
+            if cov >= a.min_forecast_coverage:
+                by_crop[(crop, start, end)].append(dist)
+        for (crop, start, end), names in sorted(by_crop.items()):
+            todo = [d for d in names if (d, a.season, crop, end.isoformat()) not in feats]
+            if not todo:
+                continue
+            try:
+                got = series_features(bundle, todo, crop, a.season, start, end)
+            except Exception as e:                   # noqa: BLE001 - one gap, not a stop
+                skipped[f"series fetch failed ({type(e).__name__})"] += len(todo)
+                print(f"  {crop} series: {e}")
+                continue
+            feats.update({(d, a.season, crop, end.isoformat()): f for d, f in got.items()})
+            write_features(feats)
+            print(f"  {crop}: temporal + Landsat features for {len(got)} district(s)")
+
     rows = [r for r in by_key.values() if r["season"] == a.season
             and r["district"] in districts and r["crop_type"] in crops]
     idx_rows, items = [], []
@@ -218,10 +330,13 @@ def main():
             continue
         used_end = date.fromisoformat(r["used_end"])
         tag = "" if cov >= 1.0 else f" (in-season, {cov:.0%} of window)"
+        extra = feats.get((r["district"], a.season, r["crop_type"], r["used_end"]), {})
         items.append(({**ids, "model_used": bundle["model_name"] + tag,
                        "lead_days": lead_days(r["crop_type"], a.season, used_end),
-                       "evaluation": "out_of_sample"}, idx, r["crop_type"]))
+                       "evaluation": "out_of_sample"}, idx, r["crop_type"], extra))
     pred_rows = predict_rows(bundle, items)
+    if len(pred_rows) < len(items):
+        skipped["forecast refused: model features unavailable"] += len(items) - len(pred_rows)
 
     training = list(csv.DictReader(open(seed.TRAINING, encoding="utf-8-sig")))
     hist = history_ndvi(a.season, training, list(by_key.values()))

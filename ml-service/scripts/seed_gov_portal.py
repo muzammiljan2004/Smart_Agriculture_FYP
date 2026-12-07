@@ -17,8 +17,9 @@ Nothing is generated, sampled or invented. Specifically:
                               of Google Earth Engine.
   gov_yield_actuals           REAL. Reported yields from the same file, with the
                               provenance string carried across verbatim.
-  gov_yield_predictions       REAL MODEL OUTPUT. app/model.pkl run over the real
-                              indices above, with the interval taken from the
+  gov_yield_predictions       REAL MODEL OUTPUT. The production model (the one
+                              app/main.py serves, app.main.model_path()) run
+                              over the real district features, with the interval taken from the
                               tree spread exactly as app/main.py does it. Rows
                               from seasons the model trained on are marked
                               'in_sample' and the portal says so.
@@ -51,6 +52,8 @@ import joblib
 import numpy as np
 from dotenv import load_dotenv
 
+from app.main import model_path
+
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
 
@@ -67,7 +70,8 @@ def require_env():
 TRAINING = ROOT / "data" / "training_data_real.csv"
 SOIL = ROOT / "data" / "district_soil.csv"
 CROPS_CSV = ROOT / "data" / "crops.csv"
-MODEL = ROOT / "app" / "model.pkl"
+# The same model the farmer portal serves -- one model across every portal.
+MODEL = model_path()
 
 # Seasons held out of training by scripts/train_real.py. A prediction for one of
 # these is genuinely out-of-sample; a prediction for any other season is a fit
@@ -244,6 +248,24 @@ def build_alerts(ndvi_by_dc, latest_season, districts, crops, seasons,
 
 # ------------------------------------------------------------------ main
 
+def training_vectors(bundle):
+    """{(district, season, crop): feature row} for a model wider than the five
+    indices + crop one-hot, built by the trainer's own build() and design(), so
+    the portal shows the forest's answer on exactly the rows it was fitted and
+    scored on. {} for the 5-index model, whose rows are assembled inline."""
+    if "temporal" not in bundle:
+        return {}
+    from scripts import train_temporal_landsat as ttl
+
+    X, _, d, s, c, raw, T, cols = ttl.build()
+    tr = np.where(~np.isin(s, list(ttl.TEST_SEASONS)))[0]
+    Xd, names, _, _ = ttl.design(X, raw, d, c, T, cols, tr)
+    if list(names) != list(bundle["feature_names"]):
+        sys.exit("The model's features differ from what the trainer builds now. "
+                 "Retrain: python -m scripts.train_temporal_landsat --save")
+    return {(str(a), str(b), str(k)): row for a, b, k, row in zip(d, s, c, Xd)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true",
@@ -286,6 +308,7 @@ def main():
     per_crop_r2 = {str(k): float(v) for k, v in (bundle.get("per_crop_r2") or {}).items()}
     print(f"model {bundle['model_name']}: {len(trained)} trained crops, "
           f"holdout seasons {sorted(holdout)}")
+    vectors = training_vectors(bundle)
 
     windows = load_crop_windows()
     soil = {r["district"]: r for r in csv.DictReader(open(SOIL, encoding="utf-8-sig"))}
@@ -351,12 +374,18 @@ def main():
             skipped["incomplete indices"] += 1
             continue
 
-        oh = {f"crop_{c}": (1.0 if c == cname else 0.0) for c in trained}
-        try:
-            vec = [idx[n] if n in idx else oh[n] for n in feature_names]
-        except KeyError as e:
-            skipped[f"feature missing {e}"] += 1
-            continue
+        if vectors:
+            vec = vectors.get((dname, slabel, cname))
+            if vec is None:
+                skipped["no temporal/Landsat feature row"] += 1
+                continue
+        else:
+            oh = {f"crop_{c}": (1.0 if c == cname else 0.0) for c in trained}
+            try:
+                vec = [idx[n] if n in idx else oh[n] for n in feature_names]
+            except KeyError as e:
+                skipped[f"feature missing {e}"] += 1
+                continue
 
         # Vector now, prediction after the loop. Calling each tree once per ROW
         # is 500 trees x ~2100 rows = a million single-row predict calls, which

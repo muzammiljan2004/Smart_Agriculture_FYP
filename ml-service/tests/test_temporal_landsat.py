@@ -101,8 +101,9 @@ def early_season_gaps_are_imputed_not_refused():
 
 
 @check
-def model_pkl_is_still_the_default():
-    assert m.MODEL_PATH.name == "model.pkl" or __import__("os").environ.get("ML_MODEL")
+def temporal_landsat_is_the_default():
+    assert m.PRODUCTION_MODEL == "model_temporal_landsat.pkl"
+    assert m.MODEL_PATH.name == m.PRODUCTION_MODEL or __import__("os").environ.get("ML_MODEL")
 
 
 if __name__ == "__main__":

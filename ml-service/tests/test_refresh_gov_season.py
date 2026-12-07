@@ -144,6 +144,49 @@ def test_unknown_season_refuses(monkeypatch, wired):
         _run(monkeypatch, "--season", "2027-28")
 
 
+@pytest.mark.slow
+def test_season_features_match_training_rows(monkeypatch):
+    """The in-season path (series_features + vector) must rebuild the exact
+    row the production model was trained on, given the same raw series --
+    otherwise government forecasts would come from a different input than
+    the one the model was scored on."""
+    import csv
+
+    import numpy as np
+
+    from app.crops import INDEX_FEATURES
+    from scripts import fetch_landsat_observations as fl
+    from scripts import fetch_temporal_observations as ft
+    from scripts import train_landsat as tl
+    from scripts import train_temporal_landsat as ttl
+
+    X, _, d, s, c, raw, T, cols = ttl.build()
+    tr = np.where(~np.isin(s, list(ttl.TEST_SEASONS)))[0]
+    Xd, names, impute, base = ttl.design(X, raw, d, c, T, cols, tr)
+    bundle = {"feature_names": names, "impute": impute, "lst_baseline": base,
+              "landsat": {"district_min_px": tl.MIN_VALID_PX}, "temporal": {"columns": cols}}
+
+    def rows(path, crop, season, num):
+        with open(path, encoding="utf-8-sig") as fh:
+            return [{**r, **{k: (float(r[k]) if r.get(k) not in (None, "") else None) for k in num}}
+                    for r in csv.DictReader(fh) if r["crop"] == crop and r["season"] == season]
+
+    keys = [("Okara", "2022-23", "wheat"), ("Sialkot", "2021-22", "rice"),
+            ("Vehari", "2022-23", "cotton")]
+    at = {k: i for i, k in enumerate(zip(d, s, c))}
+    for dist, season, crop in keys:
+        s2 = rows(tl.S2_RAW, crop, season, [*INDEX_FEATURES, "cloud_pct"])
+        ls = rows(tl.LS_RAW, crop, season, ["ndvi", "ndwi", "ndmi", "evi", "lst_c"])
+        monkeypatch.setattr(ft, "fetch_unit", lambda n, a, b: (s2, 500, 0))
+        monkeypatch.setattr(fl, "fetch_window", lambda n, a, b: (ls, 500, 0))
+        start, end = (date.fromisoformat(x) for x in rg.season_window(crop, season))
+        extra = rg.series_features(bundle, [dist], crop, season, start, end)[dist]
+        i = at[(dist, season, crop)]
+        idx = dict(zip(INDEX_FEATURES, X[i][:len(INDEX_FEATURES)]))
+        got = rg.vector(bundle, crop, idx, extra)
+        assert got is not None and np.allclose(got, Xd[i], atol=1e-6), (dist, season, crop)
+
+
 def test_seed_latest_season_ignores_seasons_without_rows():
     """Adding 2025-26/2026-27 to gov_seasons must not change what the seed
     script treats as latest (it would find no rows and drop every alert)."""
