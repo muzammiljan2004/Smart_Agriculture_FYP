@@ -347,13 +347,13 @@ export function PredictionGate({ err, fetching, onFetch, crop }) {
       </p>
       <p className={'mt-2 text-sm ' + muted}>
         {fetching
-          ? 'Reading Sentinel-2 and Sentinel-1 for this field. This usually takes 10–30 seconds.'
+          ? 'Reading Sentinel-2, Sentinel-1 and Landsat for this field. This usually takes 1–3 minutes, longer for a drawn boundary. Keep this page open.'
           : isOutOfSeason(err)
             ? `The satellite images stored for this field are all from outside the ${crop}
                growing season, so they show bare ground rather than the crop. Fetching the
                season's imagery will fix this.`
-            : `No satellite imagery has been collected for this field yet. This takes a few
-               seconds and only needs doing once per season.`}
+            : `No satellite imagery has been collected for this field yet. This takes a minute
+               or two and only needs doing once per season.`}
       </p>
       <Button variant="wheat" onClick={onFetch} disabled={fetching} className="mt-4">
         {fetching ? 'Fetching satellite imagery…' : 'Fetch satellite imagery'}
