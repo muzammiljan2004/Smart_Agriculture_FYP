@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 from functools import lru_cache
 
 import ee
-import httplib2
 from dotenv import load_dotenv
 
 from app.districts import DISTRICTS
@@ -132,11 +131,28 @@ def init():
     # sock.settimeout() when a timeout was actually supplied -- so the default
     # connection blocks forever. socket.setdefaulttimeout() does NOT cover
     # this; it was tried, and a run still hung for 4.7 hours.
+    #
+    # Now ee's DEFAULT transport (a requests session, whose connection pool is
+    # thread-safe) with the same timeout via setDeadline. The one shared
+    # httplib2.Http() used before reuses a single SSL connection per host, so
+    # the API's concurrent requests (dashboard: imagery + crop check +
+    # suitability at once) shared one SSL socket across threads, and the
+    # worker died with native heap corruption (0xc0000374) and no traceback.
     socket.setdefaulttimeout(GEE_TIMEOUT_SECONDS)
-    ee.Initialize(
-        project=os.environ["GEE_PROJECT"],
-        http_transport=httplib2.Http(timeout=GEE_TIMEOUT_SECONDS),
-    )
+    ee.Initialize(project=os.environ["GEE_PROJECT"])
+    ee.data.setDeadline(GEE_TIMEOUT_SECONDS * 1000)
+
+
+# One Earth Engine call at a time across the whole process. Restricted mode
+# refuses concurrent requests ("Exceeded Earth Engine concurrency limit"), so
+# parallel dashboard calls only bought 429s and retries.
+# ponytail: global lock, a small semaphore if the quota tier ever allows concurrency.
+_EE_LOCK = threading.Lock()
+
+
+def _locked(fn):
+    with _EE_LOCK:
+        return fn()
 
 
 def _call_with_deadline(fn, seconds):
@@ -190,7 +206,7 @@ def with_retry(fn, *, attempts=3, what="earth engine call"):
     """
     for attempt in range(1, attempts + 1):
         try:
-            return _call_with_deadline(fn, GEE_TIMEOUT_SECONDS)
+            return _call_with_deadline(lambda: _locked(fn), GEE_TIMEOUT_SECONDS)
         except (socket.timeout, TimeoutError, OSError, ConnectionError) as e:
             if attempt == attempts:
                 raise

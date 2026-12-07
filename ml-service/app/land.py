@@ -116,14 +116,17 @@ def soil_profile(lat, lng):
         ee.Image(asset).select(ROOT_ZONE_BANDS).reduce(ee.Reducer.mean()).rename(name)
         for name, asset in SOIL_LAYERS.items()
     ])
-    raw = img.reduceRegion(ee.Reducer.mean(), pt, SOIL_SCALE).getInfo()
+    from app.gee import with_retry
+
+    raw = with_retry(lambda: img.reduceRegion(ee.Reducer.mean(), pt, SOIL_SCALE).getInfo(),
+                     what="soil profile")
     if all(v is None for v in raw.values()):
         raise LookupError(f"no soil coverage at {lat},{lng}")
 
-    raw["texture_class"] = (
-        ee.Image(TEXTURE_ASSET).select("b10").rename("texture_class")
-        .reduceRegion(ee.Reducer.mode(), pt, SOIL_SCALE).getInfo().get("texture_class")
-    )
+    raw["texture_class"] = with_retry(
+        lambda: ee.Image(TEXTURE_ASSET).select("b10").rename("texture_class")
+        .reduceRegion(ee.Reducer.mode(), pt, SOIL_SCALE).getInfo(),
+        what="soil texture").get("texture_class")
 
     out = {}
     for name, (factor, _unit) in SCALING.items():
